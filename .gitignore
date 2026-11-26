@@ -1,0 +1,14 @@
+
+__pycache__/
+*.npy
+results/
+results
+*.csv
+venv/
+datasets/
+datasets
+.vscode/
+.aws/
+.codex/
+.mypy_cache/
+pretext_results/

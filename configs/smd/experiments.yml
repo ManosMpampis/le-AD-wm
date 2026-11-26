@@ -1,0 +1,9 @@
+# Same experiment variants as the PSM suite, with SMD data settings.
+# Config paths inherited from the parent retain their original location.
+extends: ../experiments.yml
+common:
+  train_db_name: smd
+  val_db_name: smd
+  fname: all
+  model_kwargs:
+    in_channels: 38

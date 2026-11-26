@@ -1,0 +1,7 @@
+extends: ../experiments.yml
+common:
+  train_db_name: psm
+  val_db_name: psm
+  fname: psm
+  model_kwargs:
+    in_channels: 25
