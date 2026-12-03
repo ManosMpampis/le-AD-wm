@@ -136,9 +136,9 @@ class TSB(OriginalDataset):
         self.test_target = sample.labels[self.series_start:]
         self.test_data = self.scaler.transform(sample.data[self.series_start:])
 
-    def _set_training_series(self, val_fraction):
+    def _set_training_series(self, val_fraction, **kwargs):
         raw_test_data = self.scaler.inverse_transform(self.test_data)
-        super()._set_training_series(val_fraction)
+        super()._set_training_series(val_fraction, **kwargs)
         self.test_data = self.scaler.transform(raw_test_data)
 
     @classmethod

@@ -4,8 +4,8 @@ This repository uses Python and PyTorch to test LeWM approaches to time-series a
 
 ## Intended workflow
 
-- **Entry point.** Run `./venv/bin/python lewm_reconstruction.py` from the repository root for the two-phase SMD experiment. The script calls `lewm.py` for each phase and passes the best-validation encoder checkpoint into reconstruction. Keep the checkpoint source and freeze setting explicit across that handoff. `Scorer.py` runs final calibration and evaluation and can replay a saved inference checkpoint.
-- **Configuration and construction.** Keep shared settings and both phases in `configs/smd_reconstruction.yml`. Write the experiment's effective settings in this file. Start with `utils/config.py` when changing config resolution or run paths, `utils/common_config.py` for data and training factories, and `models/builders.py` for model construction.
+- **Entry point.** Run one-phase configs with `lewm.py --config` and two-phase configs with `lewm_reconstruction.py --config`. The two-phase wrapper defaults to SMD reconstruction and passes the best-validation checkpoint into the second phase. Set `pretrained_stage` when the saved stage name differs from the destination stage. `Scorer.py` runs final calibration and evaluation and can replay a saved inference checkpoint.
+- **Configuration and construction.** Keep one YAML file per experiment under `configs/`. Give each phase its own backbone, encoder, score mode, optimizer, and scheduler. Start with `utils/config.py` when changing config resolution or run paths, `utils/common_config.py` for data and training factories, and `models/builders.py` for model construction.
 - **Training.** `Trainer` in `utils/trainer.py` owns the fit loop, validation loss, evaluation cadence and checkpoint lifecycle. It delegates anomaly evaluation to `Evaluator` and snapshot writes to `Checkpoints` in `utils/checkpointing.py`. Keep validation loss, calibrated test metrics and oracle test metrics distinguishable in logs and checkpoint metadata. Treat encoder transfer and full-run resume as distinct operations.
 
 ## Scoring, evaluation and online inference

@@ -1,47 +1,43 @@
-"""Part-reconstruction loss: MSE plus shape divergence on proposals.
+"""Reconstruction errors for signal and latent targets."""
 
-Shape term mirrors the math of keonlee9420/Soft-DTW-Loss (sdtw_cuda_loss.py):
-forward Bellman recursion with gamma-softmin over (diag, left, down), the
-same backward structure (expected alignment under the Gibbs distribution),
-and the same `normalize` divergence mode
-``out_xy - (out_xx + out_yy) / 2`` (Blondel 2010.08354, non-negative and
-minimized iff the series are equal). Differences from that file, deliberate:
-pure-torch implementation running on CPU and CUDA with no numba dependency
-(theirs asserts CUDA-only and caps at 1024 steps/block); gradients flow
-through the softmin recursion via autograd instead of a custom Function.
-Runs on proposed parts only, keeping the O(n*m) cost tractable.
-"""
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-class ReconL1Loss(nn.Module):
-    def __init__(self, loss: str = "l1"):
+
+def reconstruction_error(prediction, target, loss="l1", tau=1.0):
+    """Mean L1, MSE or symmetric KL across channels."""
+    prediction, target = prediction.float(), target.float()
+    if loss == "l1":
+        return F.l1_loss(prediction, target)
+    if loss == "mse":
+        return F.mse_loss(prediction, target)
+    if loss != "kl":
+        raise ValueError(f"Invalid reconstruction loss: {loss}")
+    log_p = F.log_softmax(prediction / tau, dim=1)
+    log_q = F.log_softmax(target / tau, dim=1)
+    kl_pq = (log_p.exp() * (log_p - log_q)).sum(dim=1).mean()
+    kl_qp = (log_q.exp() * (log_q - log_p)).sum(dim=1).mean()
+    return 0.5 * (kl_pq + kl_qp)
+
+
+class ReconstructionLoss(nn.Module):
+    def __init__(self, loss="l1", tau=1.0, beta=0.0):
         super().__init__()
-        kind = str(loss).lower()
-        if kind not in ("kl", "mse", "l1"):
-            raise ValueError(f"Invalid loss {loss}")
-        self.loss = kind
+        self.loss = loss.lower()
+        if self.loss not in ("kl", "l1", "mse"):
+            raise ValueError(f"Invalid reconstruction loss: {loss}")
+        self.tau = max(float(tau), 1e-3)
+        self.beta = float(beta)
 
-    def _latent_loss(self, pred: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
-            if self.loss == "mse":
-                return ((pred - tgt) ** 2).mean()
-            if self.loss == "l1":
-                return (pred - tgt).abs().mean()
-            tau = max(self.tau, 1e-3)
-            log_p = F.log_softmax(pred / tau, dim=1)
-            log_q = F.log_softmax(tgt / tau, dim=1)
-            p = log_p.exp()
-            q = log_q.exp()
-            kl_pq = (p * (log_p - log_q)).sum(dim=1).mean()
-            kl_qp = (q * (log_q - log_p)).sum(dim=1).mean()
-            return 0.5 * (kl_pq + kl_qp)
-    
-    def forward(self, outputs: dict) -> dict:
-        """Compare (B, C, W) recon vs target with fixed mean reduction."""
-        tgt = outputs["targets"]
-        recon_tgt = tgt.get("reconstruction")
+    def forward(self, outputs):
+        error = reconstruction_error(outputs["recon"], outputs["targets"]["reconstruction"],
+                                     self.loss, self.tau)
+        losses = {"loss": error, "pred_loss": error}
+        if self.beta and outputs.get("mu") is not None:
+            mu, logvar = outputs["mu"].float(), outputs["logvar"].float()
+            kl = 0.5 * (mu.square() + logvar.exp() - 1.0 - logvar).mean()
+            losses.update(loss=error + self.beta * kl, kl=kl)
+        return losses
 
-        recon = outputs["recon"]
-        l1 = (recon - recon_tgt).abs().mean()
-        return {"loss": l1, "pred_loss": l1}
+
+ReconL1Loss = ReconstructionLoss

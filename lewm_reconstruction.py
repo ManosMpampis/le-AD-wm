@@ -1,47 +1,31 @@
-"""Two-phase LEWM harness: latent pretraining, then mirrored reconstruction.
+"""Run a two-phase experiment, defaulting to mirrored reconstruction."""
 
-After LEWM pretraining through this entry point, the same
-LeWMResNetEncoder (optionally strided via ``model_kwargs.enc_strides``)
-is reused, and a NEW mirrored head (models/recon_head.py: N
-ConvTranspose1d at the mirrored rates + final 1x1 conv to input channels)
-is trained to reconstruct the normal input with mean L1 over C x W.
+from pathlib import Path
 
-Default inference is encoder + head only (fully convolutional,
-timestep-agnostic for any W with W % S == 0). The aux-crop variant keeps
-the frozen pretext TimeAuxiliary to propose latent crops at inference
-(see ReconModel.score); scoring uses configurable L1/L2/MSE reduction.
-"""
-import argparse
-from lewm import _device, run_train, set_seed
+from lewm import argument_parser, main, resolve_experiment
+from utils.checkpointing import BEST_CHECKPOINT
 
-from utils.config import create_config
 
-def main(args, update_dictionary=None):
-    # TODO: Implement a way to make the new X phases config
-    p = create_config(args.config_env, args.config_exp, args.fname, args.version,
-                      update_dictionary=update_dictionary)
-    set_seed(int(p.get("seed", 4)))
-    
-    phases = [phase for phase in p.get("phases")]
-    assert len(phases) == 2, "lewm reconstruction framework need two phases, one to train the encoder and one ae"
-    assert phases[1]["framework"]["pretrained_encoder"] == True, "Second phase of the lewm reconstructor need to load pretrained_encoder"
-    for phase in phases:
-        run_train(phase, _device(p))
-    return
-
-def cli():
-    parser = argparse.ArgumentParser(description="Two-phase LEWM reconstruction")
-    parser.add_argument("--config_env", required=True, help="Config file for the environment")
-    parser.add_argument("--config_exp", required=True, help="Config file for the experiment")
-    parser.add_argument("--fname", help="File name of the dataset machine", default="")
-    parser.add_argument("--version", help="Experiment version", type=str)
-    parser.add_argument("--score", action="store_true", help="score saved weights using this experiment config")
-    parser.add_argument("--score_checkpoint")
-    
-    parser.add_argument("--pretrained_from")
-    parser.add_argument("--phase1-version", dest="phase1_version", help="shared encoder run; defaults to --version")
-    main(parser.parse_args())
+def run(args):
+    if args.score_checkpoint or args.resume:
+        return main(args)
+    experiment = resolve_experiment(args)
+    pretrain, second_phase = experiment["phases"].values()
+    options = {"minimum_window": experiment["minimum_window"]}
+    if args.phase == pretrain["phase"] or args.stage == "pretrain":
+        return main(args, phase_config=pretrain, final_evaluation=False, **options)
+    if args.phase and args.phase != second_phase["phase"]:
+        raise ValueError(f"unknown phase {args.phase!r}")
+    source = Path(pretrain["dir"]) / BEST_CHECKPOINT
+    framework = second_phase["framework"]
+    stages = (framework.get(role, {}) for role in ("backbone", "encoder"))
+    sources = [stage.get("pretrained_from") for stage in stages if stage.get("Pretrain")]
+    external = args.pretrained_from or second_phase.get("pretrained_from") or (sources and all(sources))
+    if not (external or args.phase or args.resume is not None or args.score or args.stage == "score"):
+        source = main(args, phase_config=pretrain, final_evaluation=False, **options)
+    return main(args, phase_config=second_phase, phase_source=source, **options)
 
 
 if __name__ == "__main__":
-    cli()
+    config = Path(__file__).resolve().parent / "configs/smd_reconstruction.yml"
+    run(argument_parser("Two-phase LeWM experiment", default_config=config).parse_args())

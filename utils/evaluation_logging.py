@@ -2,6 +2,7 @@
 
 import csv
 import json
+from math import isfinite
 from pathlib import Path
 
 MODES = {"window": "Test_window", "non_overlap_window": "Test_non_overlap",
@@ -62,9 +63,33 @@ def log_losses(writer, split, losses, epoch):
 
 
 def record_losses(config, split, losses, epoch, log):
-    append_csv(Path(config["jepa_dir"]) / f"{split}.csv", {"epoch": epoch, **losses})
+    append_csv(Path(config["dir"]) / f"{split}.csv", {"epoch": epoch, **losses})
     log(f"{split} epoch {epoch} | " + ", ".join(
         f"{name}={value:.6f}" for name, value in losses.items()))
+
+
+def _append_json(directory, filename, record):
+    with (Path(directory) / filename).open("a") as stream:
+        stream.write(json.dumps(record) + "\n")
+
+
+def record_epoch(directory, epoch, losses):
+    _append_json(directory, "epochs.jsonl", {"epoch": epoch, "losses": losses})
+
+
+def record_evaluation(directory, logger, results, epoch, calibration, *, selected=False):
+    for plan, result in results.items():
+        for source, values in result.items():
+            group = f"{'selected_test' if selected else 'test'}/{plan}/{source}"
+            scalars = {name: value for name, value in values.items()
+                       if value is not None and isfinite(value)}
+            logger.metrics_summary(group, scalars, epoch)
+            logger.log(f"{group} epoch {epoch} | " + ", ".join(
+                f"{name}={value:.6f}" if name in scalars else f"{name}=undefined"
+                for name, value in values.items()))
+    _append_json(directory, "test_evaluations.jsonl",
+                 {"epoch": epoch, "selected": selected, "results": results,
+                  "calibration": calibration})
 
 
 def truncate_epoch_history(directory, completed_epoch):

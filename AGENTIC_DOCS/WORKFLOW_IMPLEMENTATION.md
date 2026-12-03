@@ -1,6 +1,6 @@
 # Workflow implementation and SMD verification
 
-The shared runner supports LeWM pretraining, mirrored reconstruction, AE, VAE and guided forecasting. The repository ships one training config for the two-phase SMD reconstruction run. [Runner](../lewm.py) · [Wrapper](../lewm_reconstruction.py) · [Training config](../configs/smd_reconstruction.yml)
+The shared runner supports SMD reconstruction, AE, VAE and guided forecasting. Use the runner for one-phase configs and the wrapper for two-phase configs. [Runner](../lewm.py) · [Wrapper](../lewm_reconstruction.py) · [Training configs](../configs/)
 
 ## Sequential checks
 

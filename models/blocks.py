@@ -17,22 +17,12 @@ def _init_weights(module):
         nn.init.kaiming_normal_(module.weight, mode='fan_in', nonlinearity='relu')
         if module.bias is not None:
             nn.init.zeros_(module.bias)
-    elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.InstanceNorm1d, nn.LayerNorm)):
+    elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.InstanceNorm1d, nn.InstanceNorm2d, nn.GroupNorm, nn.LayerNorm)):
         # Batch norm initialization
         nn.init.ones_(module.weight)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
-    elif isinstance(module, nn.InstanceNorm1d):
-        # Instance norm initialization
-        nn.init.ones_(module.weight)
-        if module.bias is not None:
-            nn.init.zeros_(module.bias)
-    elif isinstance(module, nn.LayerNorm):
-        # Layer norm initialization
-        module.weight=torch.ones(module.num_features)
-        nn.init.ones_(module.weight)
-        if module.bias is not None:
-            nn.init.zeros_(module.bias)
+
 
 def make_act(kind: str) -> nn.Module:
     """Build an activation layer by config name."""
@@ -44,75 +34,66 @@ def make_act(kind: str) -> nn.Module:
     if kind == "gelu":
         return nn.GELU()
     else:
-        raise ValueError("No activation layer with name {kind} has been configured")
+        raise ValueError(f"No activation layer with name {kind} has been configured")
 
-def make_norm(kind: str, channels: int) -> nn.Module:
-    """Build a 1D norm layer by config name."""
+def make_norm(kind: str, channels: int, dimensions: int = 1) -> nn.Module:
+    """Build a normalization layer for the convolution rank."""
     kind = str(kind).lower()
     if kind in ("none", "no", "identity"):
         return nn.Identity()
     if kind == "layer":
-        # LayerNorm over (C, T) needs no time dim; applied per-token below.
         return nn.GroupNorm(1, channels)
     if kind == "instance":
-        return nn.InstanceNorm1d(channels, affine=True)
-    return nn.BatchNorm1d(channels)
+        norm = nn.InstanceNorm1d if dimensions == 1 else nn.InstanceNorm2d
+        return norm(channels, affine=True)
+    norm = nn.BatchNorm1d if dimensions == 1 else nn.BatchNorm2d
+    return norm(channels)
+
+
+def _same_padding(length, kernel, stride, dilation):
+    output = (length + stride - 1) // stride
+    return max(0, (output - 1) * stride + dilation * (kernel - 1) + 1 - length)
 
 
 class Conv1dSamePadding(nn.Conv1d):
-    """Represents the "Same" padding functionality from Tensorflow.
-    See: https://github.com/pytorch/pytorch/issues/3867
-    Note that the padding argument in the initializer doesn't do anything now
-    """
-    def __init__(self, in_channels, out_channels, kernel_size, stride = 1, padding = 0, dilation = 1, groups = 1, bias = True, padding_mode = "zeros", device=None, dtype=None):
-        super().__init__(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode, device, dtype)
-        _init_weights(self)
-
-    def forward(self, input):
-
-        kernel, dilation, stride = self.weight.size()[2], self.dilation[0], self.stride[0]
-        l_out = l_in = input.size()[2]
-        padding = (((l_out - 1) * stride) - l_in + (dilation * (kernel - 1)) + 1)
-        input = F.pad(input, [0, padding % 2])
-        padding = (padding // 2,)
-        output = F.conv1d(input=input, weight=self.weight, bias=self.bias, stride=stride,
-                        padding=padding, dilation=dilation, groups=self.groups)
-        return output
-
-class Conv2dSamePadding(nn.Conv1d):
-    """Represents the "Same" padding functionality from Tensorflow.
-    See: https://github.com/pytorch/pytorch/issues/3867
-    Note that the padding argument in the initializer doesn't do anything now
-    """
-    def __init__(self, in_channels, out_channels, kernel_size, stride = 1, padding = 0, dilation = 1, groups = 1, bias = True, padding_mode = "zeros", device=None, dtype=None):
-        super().__init__(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode, device, dtype)
+    """Pad so the output length is ceil(input length / stride)."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         _init_weights(self)
         
-    def forward(self, input):
+    def forward(self, x):
+        pad = _same_padding(x.size(-1), self.kernel_size[0],
+                            self.stride[0], self.dilation[0])
+        return self._conv_forward(F.pad(x, (pad // 2, pad - pad // 2)),
+                                  self.weight, self.bias)
 
-        kernel, dilation, stride = self.weight.size()[2], self.dilation[0], self.stride[0]
-        l_out = l_in = input.size()[2]
-        padding = (((l_out - 1) * stride) - l_in + (dilation * (kernel - 1)) + 1)
-        input = F.pad(input, [0, padding % 2, 0, padding % 2])
-        padding = (padding // 2, 0, padding // 2, 0)
-        output = F.conv1d(input=input, weight=self.weight, bias=self.bias, stride=stride,
-                        padding=padding, dilation=dilation, groups=self.groups)
-        return output
+
+class Conv2dSamePadding(nn.Conv2d):
+    """Pad the frame and frequency axes independently."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _init_weights(self)
+        
+    def forward(self, x):
+        height, width = (
+            _same_padding(*axis)
+            for axis in zip(x.shape[-2:], self.kernel_size, self.stride, self.dilation)
+        )
+        padded = F.pad(x, (width // 2, width - width // 2,
+                           height // 2, height - height // 2))
+        return self._conv_forward(padded, self.weight, self.bias)
+
 
 class CausalConv1dSamePadding(nn.Conv1d):
-    """Represents the "Same" padding functionality from Tensorflow.
-    See: https://github.com/pytorch/pytorch/issues/3867
-    Note that the padding argument in the initializer doesn't do anything now
-    """
-    def forward(self, input):
+    """Use a past-only receptive field while preserving ceil-stride length."""
 
-        kernel, dilation, stride = self.weight.size()[2], self.dilation[0], self.stride[0]
-        l_out = l_in = input.size()[2]
-        padding = (((l_out - 1) * stride) - l_in + (dilation * (kernel - 1)) + 1)
-        input = F.pad(input, (padding, 0))
-        output = F.conv1d(input=input, weight=self.weight, bias=self.bias, stride=stride,
-                        padding=0, dilation=dilation, groups=self.groups)
-        return output
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _init_weights(self)
+
+    def forward(self, x):
+        pad = self.dilation[0] * (self.kernel_size[0] - 1)
+        return self._conv_forward(F.pad(x, (pad, 0)), self.weight, self.bias)
 
 
 class ConvBlock1d(nn.Module):
@@ -159,7 +140,7 @@ class ConvBlock2d(nn.Module):
                                       kernel_size=kernel,
                                       stride=stride,
                                       dilation=dilation)
-        self.norm = make_norm(norm, out_ch)
+        self.norm = make_norm(norm, out_ch, dimensions=2)
         self.act = make_act(act)
         self.drop = nn.Dropout(dropout) if dropout>0.0 else nn.Identity()
         _init_weights(self.conv)
@@ -170,64 +151,64 @@ class ConvBlock2d(nn.Module):
         return self.drop(self.act(self.norm(self.conv(x))))
 
 
+def layer_options(values, count, name):
+    """Broadcast one setting or validate one positive integer per layer."""
+    options = [values] if type(values) is int else list(values)
+    if len(options) == 1:
+        options *= count
+    if len(options) != count or any(type(v) is not int or v < 1 for v in options):
+        raise ValueError(f"{name} needs one positive integer per layer")
+    return options
+
+
 class StackedConvBlock(nn.Module):
-    """N convolutions at fixed resolution: downsample once, refine rest.
+    """A convolution stack with one channel count per layer."""
 
-    Args:
-        in_ch: input channels. out_ch: output channels.
-        depth: total convs in this block (>= 1).
-        kernels: kernel per conv (scalar broadcasts).
-        stride: applied to the FIRST conv only; rest are stride-1.
-    """
-
-    def __init__(self, in_ch: int, out_ch: list,
-                 kernels: list =[5, 5], stride: list = [2], dilation: list = [1],
-                 act: str = "gelu", norm: str = "batch", dropout: float = 0.1, causal: bool = False):
+    def __init__(self, in_ch, out_ch, kernels=5, strides=1, dilation=1,
+                 act="gelu", norm="batch", dropout=0.1, causal=False):
         super().__init__()
-        ks = list(kernels)
-        st = list(stride)
-        dl = list(dilation)
-        ch = [in_ch] + out_ch
-        if len(st) == 1: st = st * len(ks)
-        if len(dl) == 1: dl = dl * len(ks)
-        assert len(ks) == len(st) == len(dl) == len(ch)
-        self.layers = nn.Sequential(
-            *[
-                ConvBlock1d(ch[i], ch[i+1], kernel=ks[i], stride=st[i], dilation=dl[i], 
-                            act=act, norm=norm, dropout=dropout, causal=causal) for i in len(ks)
-            ]
-        )
+        channels = [out_ch] if type(out_ch) is int else list(out_ch)
+        if not channels or any(type(c) is not int or c < 1 for c in channels):
+            raise ValueError("channels must contain positive integers")
+        kernels = layer_options(kernels, len(channels), "kernels")
+        self.strides = layer_options(strides, len(channels), "strides")
+        dilations = layer_options(dilation, len(channels), "dilation")
+        self.out_channels = channels[-1]
+        self.layers = nn.Sequential(*[
+            ConvBlock1d(in_dim, out_dim, kernel, stride, rate,
+                        act, norm, dropout, causal)
+            for in_dim, out_dim, kernel, stride, rate in
+            zip([in_ch] + channels, channels, kernels, self.strides, dilations)
+        ])
 
     def forward(self, x):
-        """Run the stacked convolutions in order."""
         return self.layers(x)
 
-    
+
 class ResnetConvBlock(nn.Module):
-    """Residual convolution block.
+    """Convolutional residual block with the same stride on both branches."""
 
-    Args:
-        in_ch: input channels. out_ch: output channels.
-        depth: total convs in this block (>= 1).
-        kernels: kernel per conv (scalar broadcasts).
-        stride: applied to the FIRST conv only; rest are stride-1.
-    """
-
-    def __init__(self, in_ch: int, out_ch: list,
-                 kernels: list =[7, 5, 3], stride: int = 1, residual_kernel: int = 5,
-                 act: str = "gelu", norm: str = "batch", dropout: float = 0.1, causal: bool = False):
+    def __init__(self, in_ch, out_ch, kernels=(7, 5, 3), stride=1,
+                 residual_kernel=5, act="gelu", norm="batch", dropout=0.1,
+                 causal=False):
         super().__init__()
-        stride = [stride] + ([1] * (len(kernels)-1))
-        assert len(kernels) > 1, "residual block should have more than one kernel in their main arm"
-        self.main = nn.Sequential(
-            StackedConvBlock(in_ch, out_ch[:-1], kernels[:-1], stride[:-1], 1, act, norm, dropout, causal),
-            ConvBlock1d(out_ch[-2], out_ch[-1], residual_kernel[-1], stride[-1], 1, "none", norm, dropout, causal)
-            )
-        self.residual = ConvBlock1d(in_ch, out_ch, residual_kernel, stride[0], 1, "none", norm, dropout, causal)
+        if not kernels:
+            raise ValueError("encoder blocks need at least one kernel")
+        strides = [stride] + [1] * (len(kernels) - 1)
+        layers = []
+        if len(kernels) > 1:
+            layers.append(StackedConvBlock(in_ch, [out_ch] * (len(kernels) - 1),
+                                           kernels[:-1], strides[:-1], act=act,
+                                           norm=norm, dropout=dropout, causal=causal))
+        layers.append(ConvBlock1d(out_ch if len(kernels) > 1 else in_ch, out_ch,
+                                  kernels[-1], strides[-1], act="none",
+                                  norm=norm, dropout=dropout, causal=causal))
+        self.main = nn.Sequential(*layers)
+        self.residual = ConvBlock1d(in_ch, out_ch, residual_kernel, stride,
+                                    act="none", norm=norm, dropout=dropout, causal=causal)
         self.act = make_act(act)
 
     def forward(self, x):
-        """Run the stacked convolutions in order."""
         return self.act(self.main(x) + self.residual(x))
 
 
@@ -238,10 +219,13 @@ class CrossAttention(nn.Module):
                  dropout=0.1, position_encoding="none",
                  position_on="all", position_scale=1.0):
         super().__init__()
+        if type(num_heads) is not int or num_heads < 1:
+            raise ValueError("num_heads must be a positive integer")
         if not 0 <= dropout < 1:
             raise ValueError("attention dropout must be in [0, 1)")
         if position_encoding not in ("none", "sinusoidal"):
             raise ValueError("position_encoding must be none or sinusoidal")
+        position_on = "qk" if position_on == "both" else position_on
         if position_on not in ("query", "key", "value", "qk", "qv", "kv", "all"):
             raise ValueError("position_on must be query, key, value, qk, qv, kv, or all")
         if (isinstance(position_scale, bool) or not isinstance(position_scale, (int, float))
@@ -253,17 +237,15 @@ class CrossAttention(nn.Module):
         self.position_on = position_on
         self.position_scale = float(position_scale)
 
-        self.q_enc = nn.Identity()
-        self.k_enc = nn.Identity()
-        self.v_enc = nn.Identity()
-        if position_encoding == "sinusoidal":
-            if position_on in ("query", "qk", "qv", "all"):
-                self.q_enc = self._with_position
-            if position_on in ("key", "qk", "kv", "all"):
-                self.k_enc = self._with_position
-            if position_on in ("value", "qv", "kv", "all"):
-                self.v_enc = self._with_position
-        
+        positional_inputs = {
+            "query": {"query"}, "key": {"key"}, "value": {"value"},
+            "qk": {"query", "key"}, "qv": {"query", "value"},
+            "kv": {"key", "value"}, "all": {"query", "key", "value"},
+        }
+        self.positional_inputs = (
+            positional_inputs[position_on] if position_encoding == "sinusoidal" else set()
+        )
+
     def _with_position(self, z):
         """Add fixed sinusoids in feature-token units, supporting any length/width."""
         channels, length = z.shape[1:]
@@ -276,20 +258,22 @@ class CrossAttention(nn.Module):
         encoding[1::2] = angles[:channels // 2].cos()
         return z + self.position_scale * encoding.to(z.dtype).unsqueeze(0)
 
-    def forward(self, kv, q):
-        # Enrich attention addressing only. Keep content Q/K/V unchanged for
-        # SIGReg and the clean Query reconstruction target.
-        query = self.q_enc(kv["query"])
-        key = self.k_enc(q)
-        value = self.v_enc(kv["value"])
+    def forward(self, query, key, value):
+        if (any(t.ndim != 3 for t in (query, key, value)) or
+                query.shape[:2] != key.shape[:2] or key.shape != value.shape or
+                query.size(1) % self.num_heads):
+            raise ValueError("attention requires matching Q/K/V widths divisible by num_heads")
 
-        def heads(z):
-            b, c, t = z.shape
-            return z.reshape(b, self.num_heads, c // self.num_heads, t).transpose(-1, -2)
+        def heads(name, z):
+            if name in self.positional_inputs:
+                z = self._with_position(z)
+            batch, channels, tokens = z.shape
+            return z.reshape(batch, self.num_heads, channels // self.num_heads,
+                             tokens).transpose(-1, -2)
 
-        attended = F.scaled_dot_product_attention( heads(query), heads(key), heads(value),
-            dropout_p=self.dropout if self.training else 0.0)
-        
-        b, _, t, _ = attended.shape
-        attended = attended.transpose(-1, -2).reshape(b, -1, t)
-        return attended
+        attended = F.scaled_dot_product_attention(
+            heads("query", query), heads("key", key), heads("value", value),
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        batch, _, tokens, _ = attended.shape
+        return attended.transpose(-1, -2).reshape(batch, -1, tokens)

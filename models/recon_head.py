@@ -18,7 +18,7 @@ class ReconUpsampleBlock(nn.Module):
         #   s>1 -> k=4,pad=1,out_pad=s-2 multiplies length by s exactly
         # (dilation 1; strided+dilated combos are out of contract).
         if stride == 1:
-            kernel, pad, out_pad = 5, 2, 0
+            kernel, pad, out_pad = 5, 2 * dilation, 0
         else:
             assert int(dilation) == 1, "strided+dilated head out of contract"
             kernel, pad, out_pad = 4, 1, int(stride) - 2
@@ -81,7 +81,7 @@ class MirroredReconHead(nn.Module):
 
 
 def build_mirrored_head(encoder, norm: str = "batch", dropout: float = 0.0,
-                        dilations=None, *, out_channels=None, upsample=True):
+                        dilations=None, *, out_channels=None, upsample=True, backbone=None):
     """Derive the decoder's hidden channel ladder from the encoder unchanged.
 
     Defaults reconstruct raw input, exactly as the original LEWM head.
@@ -92,12 +92,17 @@ def build_mirrored_head(encoder, norm: str = "batch", dropout: float = 0.0,
         ladder = list(encoder.channel_ladder)
     else:
         ladder = [encoder.blocks[0].main[0].conv.in_channels, encoder.output_dims]
-    strides = list(getattr(encoder, "enc_strides", [1] * (len(ladder) - 1)))
+    strides = list(encoder.strides)
+    if backbone is not None and hasattr(backbone, "strides"):
+        ladder = backbone.channel_ladder[:-1] + ladder
+        strides = list(backbone.strides) + strides
     if out_channels is not None:
         if int(out_channels) < 1:
             raise ValueError("reconstruction output channels must be positive")
         ladder[0] = int(out_channels)
     if not upsample:
         strides = [1] * len(strides)
+    if not strides:
+        return nn.Conv1d(encoder.output_dims, ladder[0], kernel_size=1)
     return MirroredReconHead(ladder, strides, norm=norm, dropout=dropout,
                              dilations=dilations)

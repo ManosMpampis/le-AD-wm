@@ -9,16 +9,22 @@ class ResNetEncoder(nn.Module):
 
     def __init__(self, in_ch: int = 38, out_ch=(32, 64),
                  kernels=(7, 5, 3), residual_kernel: int = 5,
-                 norm: str = "batch", act: str = "gelu", dropout: bool = True,
+                 norm: str = "batch", act: str = "gelu", dropout: float = 0.1,
                  strides=None):
         super().__init__()
         
-        out_ch = [in_ch] + list(out_ch)
+        out_ch = [in_ch] + ([out_ch] if isinstance(out_ch, int) else list(out_ch))
+        kernels = [kernels] if isinstance(kernels, int) else kernels
         n_blocks = len(out_ch) - 1
 
         if strides is None:
             strides = [1] * n_blocks
+        if isinstance(strides, int):
+            strides = [strides] * n_blocks
+        elif len(strides) == 1:
+            strides = list(strides) * n_blocks
         strides = [int(s) for s in strides]
+        residual_kernels = [residual_kernel] * n_blocks if isinstance(residual_kernel, int) else residual_kernel
 
         assert len(strides) == n_blocks, \
             f"enc_strides {strides} must match num blocks {n_blocks}"
@@ -27,7 +33,7 @@ class ResNetEncoder(nn.Module):
         self.blocks = nn.Sequential(
             *[ResnetConvBlock(
                 out_ch[i], out_ch[i + 1],
-                kernels=kernels, residual_kernel=residual_kernel,
+                kernels=kernels, residual_kernel=residual_kernels[i],
                 norm=norm, act=act, dropout=dropout, stride=int(strides[i]))
               for i in range(n_blocks)]
         )

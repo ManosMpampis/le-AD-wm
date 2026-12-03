@@ -12,10 +12,9 @@ Training is always on full normal windows (Q10b).
 """
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-from utils.reconstruction_scores import reconstruction_score_map, normalize_score_mode
+from torch import nn
+from models.recon_head import build_mirrored_head
+from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
 def _connected_components_1d(flags):
@@ -33,109 +32,82 @@ def _connected_components_1d(flags):
 
 
 class ReconModel(nn.Module):
-    """Encoder + mirrored recon head (+ optional frozen aux for aux-crop)."""
+    """Encoder + mirrored recon head (+ optional aux for aux-crop)."""
 
-    def __init__(self, encoder: nn.Module, head: nn.Module, aux=None,
-                 score_mode: str = "l1"):
+    def __init__(self, encoder, head=None, aux=None, score_mode="l1",
+                 *, recon_kwargs=None, freeze_encoder=False, score_aux_crop=False,
+                 backbone=None, freeze_backbone=False):
         super().__init__()
+        self.backbone = backbone if backbone is not None else nn.Identity()
         self.encoder = encoder
-        self.head = head
+        self.backbone_frozen, self.encoder_frozen = freeze_backbone, freeze_encoder
+        self.backbone.requires_grad_(not freeze_backbone)
+        self.encoder.requires_grad_(not freeze_encoder)
+        self.train()
+        options = {"norm": getattr(encoder, "norm", "batch"), "dropout": getattr(encoder, "dropout", 0.0)}
+        options.update(recon_kwargs or {})
+        self.head = head if head is not None else build_mirrored_head(encoder, backbone=backbone, **options)
         self.aux = aux
         self.score_mode = normalize_score_mode(score_mode)
-        lat_d = int(getattr(encoder, "output_dims", 0))
-        self.level_dims = [lat_d]
-        self.level_strides = [int(getattr(encoder, "total_stride", 1))]
+        self.score_aux_crop = score_aux_crop
+        self.total_stride = getattr(self.backbone, "total_stride", 1) * encoder.total_stride
+        self.level_dims = [encoder.output_dims]
+        self.level_strides = [self.total_stride]
         self.anti_collapse = "none"
-        self.encoder_frozen = False
 
-    @property
-    def total_stride(self):
-        """Total downsampling S (Phase-2 contract divisor)."""
-        return int(self.level_strides[0])
+    def train(self, mode=True):
+        super().train(mode)
+        if self.backbone_frozen:
+            self.backbone.eval()
+        if self.encoder_frozen:
+            self.encoder.eval()
+        return self
+
+    def score_span(self, window):
+        return 0, window
 
     def reconstruct(self, x):
-        """Full-window recon (B, C, W)."""
-        return self.head(self.encoder(x))
+        return self(x)["recon"]
 
     def forward(self, x, mask=None, action=None):
-        """Trainer contract: dense recon of the (clean, normal-only) input."""
-        z = self.encoder(x)
-        x_hat = self.head(z)
-        return {
-            "recon": x_hat,
-            "target": x,
-            "context": z,
-            "latents": z,
-            "targets": z,
-            "predicted": z,
-            "mask": None,
-            "action": None,
-        }
+        z = self.encoder(self.backbone(x))
+        return {"recon": self.head(z), "targets": {"reconstruction": x}, "latents": z}
 
-    def latent_variance(self, latents):
-        """Collapse diagnostic: mean per-dim variance."""
-        z = latents
-        return z.transpose(1, 2).reshape(-1, z.size(1)).var(dim=0).mean().item()
+    def fit(self, x):
+        return self(x)
 
-    # -- scoring (fp32, eval mode) --------------------------------------
     @torch.no_grad()
     def score(self, x, aux_crop=None):
-        """Anomaly evidence fused to (B, W).
-
-        Full mode: configured channel reduction of reconstruction residuals.
-        Aux-crop mode: latent crops from aux proposals, zeros elsewhere,
-        zeros everywhere when the aux proposes nothing (Q10c).
-        ``aux_crop=None`` (the Scorer path) reads ``self.score_aux_crop``.
-        """
+        """Score either the full input or only segments proposed by the auxiliary head."""
         if aux_crop is None:
-            aux_crop = bool(getattr(self, "score_aux_crop", False))
+            aux_crop = self.score_aux_crop
         was_training = self.training
         self.eval()
-        if not aux_crop:
-            x_hat = self.head(self.encoder(x))
-            fused, errors = reconstruction_score_map(x_hat, x, self.score_mode)
-            out = {"fused": fused, "signals": {f"channel/{i}": errors[:, i]
-                                for i in range(errors.shape[1])}}
-            if was_training:
-                self.train()
-            return out
-        if self.aux is None:
-            raise ValueError("aux_crop=True needs aux (with_aux=true + "
-                             "pretrained aux weights)")
-        s = self.total_stride
-        z = self.encoder(x)
-        logits, _ = self.aux(z)
-        prob = torch.sigmoid(logits).detach()
-        b, w = x.shape[0], x.shape[-1]
-        fused = x.new_zeros((b, w))
-        dimensions = x.new_zeros((b, x.shape[1], w))
-        for i in range(b):
-            flags = (prob[i] > 0.5).detach().cpu().tolist()
-            for (l, r) in _connected_components_1d(flags):
-                if r <= l:
-                    continue
-                z_crop = z[i:i + 1, :, l:r]
-                x_hat_crop = self.head(z_crop)
-                # Target input segment mirrored by the stride mapping.
-                tgt = x[i:i + 1, :, l * s:r * s]
-                if x_hat_crop.shape[-1] != tgt.shape[-1]:
-                    # Defensive: shapes match exactly when W % S == 0 and the
-                    # head mirrors the encoder rates; never crop silently in
-                    # the default contract, just surface the mismatch.
-                    raise RuntimeError(
-                        f"recon crop len {x_hat_crop.shape[-1]} != target "
-                        f"len {tgt.shape[-1]} (l={l}, r={r}, S={s})")
-                crop_fused, crop_errors = reconstruction_score_map(
-                    x_hat_crop, tgt, self.score_mode)
-                errors = crop_errors.squeeze(0)
-                dimensions[i, :, l * s:r * s] = errors.to(dimensions.dtype)
-                fused[i, l * s:r * s] = crop_fused.squeeze(0).to(fused.dtype)
-        if was_training:
-            self.train()
-        fused = fused.to(x.dtype)
-        return {"fused": fused, "signals": {f"channel/{i}": dimensions[:, i]
-                             for i in range(dimensions.shape[1])}}
+        try:
+            z = self.encoder(self.backbone(x))
+            if not aux_crop:
+                return residual_scores(self.head(z), x, self.score_mode)
+            if self.aux is None:
+                raise ValueError("aux_crop=True requires an auxiliary head")
+            logits, _ = self.aux(z)
+            aux_stride = getattr(self.aux, "stride", 1)
+            flags = (logits > 0).repeat_interleave(aux_stride, dim=-1)[..., :z.size(-1)]
+            stride = self.total_stride
+            fused = x.new_zeros((x.size(0), x.size(-1)), dtype=torch.float32)
+            errors = x.new_zeros(x.shape, dtype=torch.float32)
+            for i, row in enumerate(flags.tolist()):
+                for left, right in _connected_components_1d(row):
+                    raw = slice(left * stride, right * stride)
+                    prediction = self.head(z[i:i + 1, :, left:right])
+                    crop = residual_scores(prediction, x[i:i + 1, :, raw], self.score_mode)
+                    fused[i, raw] = crop["fused"][0]
+                    for ch, signal in enumerate(crop["signals"].values()):
+                        errors[i, ch, raw] = signal[0]
+            return {"fused": fused,
+                    "signals": {f"channel/{i}": errors[:, i] for i in range(errors.size(1))},
+                    "offset": 0}
+        finally:
+            self.train(was_training)
 
     def score_with_flag(self, x):
-        """Scorer contract wrapper (reads self.score_aux_crop at call time)."""
-        return self.score(x, aux_crop=bool(getattr(self, "score_aux_crop", False)))
+        return self.score(x)

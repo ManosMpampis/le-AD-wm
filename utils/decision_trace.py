@@ -4,79 +4,60 @@ import base64
 import json
 from pathlib import Path
 
+import numpy as np
 
-def write_final_decision_trace(model, device, series, config, threshold, *,
-                               options=None, score_transform=None,
-                               threshold_operator="ge",
-                               score_label="Mean score", labels=None) -> dict | None:
-    """Replay a bounded prefix of final scoring and write its decision graph.
 
-    The default 256-window limit keeps a normal score run from embedding a
-    multi-gigabyte history in HTML. Set decision_trace.max_windows to null
-    to replay the complete evaluation window sequence.
-    """
-    from utils.scoring import RunningScorer, evaluation_options
+class DecisionTrace:
+    """Store the outputs affected by each complete input-window arrival."""
 
-    setting = config.get("decision_trace", {})
-    if setting is False:
-        return None
-    if setting is None or setting is True:
-        setting = {}
-    if not isinstance(setting, dict):
-        raise ValueError("decision_trace must be a YAML mapping or false")
-    limit = setting.get("max_windows", 256)
-    if limit is not None:
-        if isinstance(limit, bool) or int(limit) != limit or int(limit) < 1:
-            raise ValueError("decision_trace.max_windows must be positive or null")
-        limit = int(limit)
-    options = dict(evaluation_options(config) if options is None else options)
-    window, stride = int(options.pop("wsz")), int(options.pop("stride"))
-    if len(series) < window:
-        raise ValueError("series is shorter than the decision trace input window")
-    starts = list(range(0, len(series) - window + 1, stride))
-    if options.get("include_last_window", stride < window) and starts[-1] != len(series) - window:
-        starts.append(len(series) - window)
-    selected = starts if limit is None else starts[:limit]
-    running = RunningScorer(
-        model, device, window, check_mask=options.get("check_mask"),
-        latency_offset=options.get("latency_offset", 0), threshold=threshold,
-        record_history=True, threshold_operator=threshold_operator,
-        score_transform=score_transform, series_length=len(series))
-    for start in selected:
-        running.update(series[start:start + window], start)
-    trace = running.decision_trace()
-    if labels is not None:
-        import numpy as np
+    def __init__(self, name, axis, labels, threshold):
+        self.name = name
+        self.axis = axis
+        self.threshold = threshold
+        self.decisions = {}
+        edges = np.diff(np.pad(labels.astype(np.int8), (1, 1)))
+        self.truth = list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()))
+        self.series_length = len(labels)
+        self.updates = []
 
-        labels = np.asarray(labels)
-        if labels.ndim != 1 or len(labels) != len(series):
-            raise ValueError("decision trace labels must match the series length")
-        active = (labels != 0).astype(np.int8)
-        edges = np.diff(np.pad(active, (1, 1)))
-        trace["ground_truth_intervals"] = list(zip(
-            np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()))
-    trace["score_label"] = score_label
-    trace["series_length"] = len(series)
-    trace["scope"] = {
-        "recorded_windows": len(selected), "total_windows": len(starts),
-        "first_input_start": selected[0], "last_input_start": selected[-1],
-        "truncated": len(selected) < len(starts),
-    }
-    directory = Path(config["jepa_dir"])
-    html_path = directory / "decision_trace.html"
-    json_path = directory / "decision_trace.json"
-    save_decision_trace_html(trace, html_path)
-    json_path.write_text(json.dumps(trace, indent=2, allow_nan=False))
-    return {"html": str(html_path), "json": str(json_path), **trace["scope"]}
+    def record(self, aggregator, index, affected, labels):
+        scores = aggregator.record[affected] / aggregator.counts[affected]
+        output_indices = aggregator.indices[affected]
+        decisions = (scores >= self.threshold).tolist()
+        changed = [int(position) for position, decision in zip(output_indices, decisions)
+                   if self.decisions.get(position) != decision]
+        self.decisions.update(zip(output_indices, decisions))
+        input_start, input_end = map(int, aggregator.input_intervals[index])
+        start, end = map(int, aggregator.scored_intervals[index])
+        # The graph's horizontal axis is raw time for both plan kinds.
+        # Window output indices are stored separately from their raw locations.
+        positions = [start] if self.axis == "window" and len(output_indices) else output_indices.tolist()
+        self.updates.append({
+            "window_index": index, "window_start": input_start, "window_end": input_end,
+            "available_at": input_end, "checking_start": start, "checking_end": end,
+            "indices": positions, "output_indices": output_indices.tolist(),
+            "scores": scores.tolist(), "counts": aggregator.counts[affected].tolist(),
+            "labels": labels.tolist(),
+            "decisions": decisions, "changed_output_indices": changed,
+        })
+
+    def result(self):
+        return {
+            "title": self.name, "axis": self.axis, "threshold": self.threshold,
+            "prediction_operator": ">=", "score_label": "Anomaly score",
+            "series_length": self.series_length, "ground_truth_intervals": self.truth,
+            "updates": self.updates,
+            "scope": {"total_windows": len(self.updates), "recorded_windows": len(self.updates)},
+        }
 
 
 def render_decision_trace_fragment(trace: dict) -> str:
-    """Embed a numeric RunningScorer trace in the reusable graph fragment."""
+    """Embed a numeric decision trace in the reusable graph fragment."""
     if trace.get("threshold") is None:
         raise ValueError("decision trace needs a calibrated threshold")
     if not trace.get("updates"):
         raise ValueError("decision trace has no window updates")
-    source = Path(__file__).with_name("decision_trace_fragment.html").read_text()
+    source = Path(__file__).with_name("decision_trace_fragment.html").read_text(encoding="utf-8")
     data = json.dumps(trace, allow_nan=False).encode("utf-8")
     encoded = base64.b64encode(data).decode("ascii")
     return source.replace("__TRACE_BASE64__", encoded, 1)
@@ -111,4 +92,4 @@ def save_decision_trace_html(trace: dict, path) -> None:
 </style>
 </head>
 <body><main>''' + fragment + '''</main></body></html>'''
-    Path(path).write_text(html)
+    Path(path).write_text(html, encoding="utf-8")

@@ -4,64 +4,67 @@ import torch
 from torch import nn
 
 from models.recon_head import build_mirrored_head
-from utils.reconstruction_scores import reconstruction_score_map, normalize_score_mode
+from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
 class ReconstructionBaseline(nn.Module):
-    """The same encoder/decoder in both arms; only VAE adds a posterior."""
+    """The same encoder and decoder in both arms, with a posterior for VAE."""
 
-    def __init__(self, model_kwargs: dict, recon_kwargs: dict, variational: bool,
-                 score_mode: str = "l1", encoder=None):
+    def __init__(self, encoder, *, variational, recon_kwargs=None, score_mode="l1",
+                 freeze_encoder=False, backbone=None, freeze_backbone=False):
         super().__init__()
-        if encoder is None:
-            from models import get_backbone
-
-            encoder = get_backbone("lewm_resnet", **model_kwargs)["model"]
+        self.backbone = backbone if backbone is not None else nn.Identity()
         self.encoder = encoder
-        
-        self.decoder = build_mirrored_head(
-            self.encoder,
-            norm=recon_kwargs.get("norm", model_kwargs.get("norm", "batch")),
-            dropout=float(recon_kwargs.get("dropout", model_kwargs.get("dropout", 0.0))),
-        )
-        self.variational = bool(variational)
-        self.scor_emode = normalize_score_mode(score_mode)
+        self.backbone_frozen, self.encoder_frozen = freeze_backbone, freeze_encoder
+        self.backbone.requires_grad_(not freeze_backbone)
+        self.encoder.requires_grad_(not freeze_encoder)
+        self.train()
+        options = {"norm": getattr(encoder, "norm", "batch"), "dropout": getattr(encoder, "dropout", 0.0)}
+        options.update(recon_kwargs or {})
+        self.decoder = build_mirrored_head(encoder, backbone=backbone, **options)
+        self.variational = variational
+        self.score_mode = normalize_score_mode(score_mode)
+        self.anti_collapse = "none"
+        if variational:
+            dim = encoder.output_dims
+            self.mu = nn.Conv1d(dim, dim, kernel_size=1)
+            self.logvar = nn.Conv1d(dim, dim, kernel_size=1)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.backbone_frozen:
+            self.backbone.eval()
+        if self.encoder_frozen:
+            self.encoder.eval()
+        return self
+
+    def score_span(self, window):
+        return 0, window
+
+    def forward(self, x, sample=None):
+        z = self.encoder(self.backbone(x))
+        mu = logvar = None
         if self.variational:
-            d = self.encoder.output_dims
-            self.mu = nn.Conv1d(d, d, kernel_size=1)
-            self.logvar = nn.Conv1d(d, d, kernel_size=1)
+            mu = self.mu(z)
+            logvar = self.logvar(z).clamp(-20.0, 20.0)
+            z = mu
+            sample = self.training if sample is None else sample
+            if sample:
+                z = z + torch.randn_like(mu) * torch.exp(0.5 * logvar)
+        return {
+            "recon": self.decoder(z), "targets": {"reconstruction": x},
+            "mu": mu, "logvar": logvar, "latents": z if mu is None else mu,
+        }
 
-    @property
-    def total_stride(self) -> int:
-        return self.encoder.total_stride
-
-    def forward(self, x: torch.Tensor, sample: bool | None = None) -> dict:
-        h = self.encoder(x)
-        if not self.variational:
-            return {"recon": self.decoder(h), "mu": None, "logvar": None, "latent": h}
-        mu = self.mu(h)
-        logvar = self.logvar(h).clamp(-20.0, 20.0)
-        if sample is None:
-            sample = self.training
-        z = mu + torch.randn_like(mu) * torch.exp(0.5 * logvar) if sample else mu
-        return {"recon": self.decoder(z), "mu": mu, "logvar": logvar, "latent": mu}
+    def fit(self, x):
+        return self(x)
 
     @torch.no_grad()
-    def score(self, x: torch.Tensor) -> dict:
-        """One configured reconstruction-error score per timestep."""
-        reconstruction = self.forward(x, sample=False)["recon"]
-        fused, error = reconstruction_score_map(
-            reconstruction, x, self.score_mode)
-        return {"fused": fused,
-                "signals": {f"channel/{c}": error[:, c]
-                            for c in range(error.shape[1])}}
-
-
-def reconstruction_objective(outputs: dict, target: torch.Tensor,
-                             beta: float) -> dict:
-    mse = (outputs["recon"] - target).square().mean()
-    if outputs["mu"] is None:
-        kl = mse.new_zeros(())
-    else:
-        kl = 0.5 * (outputs["mu"].square() + outputs["logvar"].exp() - 1.0 - outputs["logvar"]).mean()
-    return {"loss": mse + beta * kl, "mse": mse, "kl": kl}
+    def score(self, x):
+        """Evaluate full-window residuals, using the posterior mean for VAE."""
+        was_training = self.training
+        self.eval()
+        try:
+            return residual_scores(self(x, sample=False)["recon"], x, self.score_mode)
+        finally:
+            self.train(was_training)

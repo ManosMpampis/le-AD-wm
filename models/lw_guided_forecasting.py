@@ -1,165 +1,142 @@
-"""Frozen LEWM features -> convolutional Q/K/V -> attention -> mirrored head."""
+"""Separate history and observed target crops for guided feature prediction."""
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from models.blocks import Conv1dSamePadding, StackedConvBlock, CrossAttention, ConvBlock1d
-from utils.reconstruction_scores import normalize_score_mode, reconstruction_score_map
+from models.blocks import CrossAttention, StackedConvBlock
+from models.recon_head import build_mirrored_head
+from utils.reconstruction_scores import normalize_score_mode, residual_scores, score_autocast
 
-class ForecastingEngine(nn.Module):
-    def __init__(self, history_ratio, future_ratio):
-        super().__init__()
-        self.hr = history_ratio if history_ratio is not None else 1
-        self.fr = future_ratio  if future_ratio is not None else 1
-        self.total_part = self.hr + self.fr
 
-    def forward(self, x):
-        if x.size(-1) % self.total_part:
-            raise ValueError("window must be divisible by feature extractor stride")
-        tokens = x // self.total_stride
+class ForecastingEngine:
+    """Split the token grid by a history-to-target ratio."""
 
-        context, target = (0, tokens * self.hr), (tokens * self.hr, tokens * self.fr)
-        if not context[1] <= target[0] < target[1] <= tokens:
-            raise ValueError("context must precede target without overlap, inside the feature map")
-        history = x[..., context[0]:context[1]]
-        future = x[..., target[0]:target[1]]
-        return history, future
-
-class CrossAttentionLeWM(nn.Module):
-    """Two crop LEWM with a fixed feature extractor and trainable Q/K/V encoder.
-
-    Crop intervals are half-open FEATURE TOKEN indices. With stride S,
-    [a,b] refers to raw input [a*S,b*S]. Omitted intervals split in half.
-    ``observed`` obtains Query from the second crop (conditional reconstruction).
-    Separate extraction isolates receptive fields; full extraction is available
-    for the observed arm to literally crop one full-window feature map.
-    """
-
-    def __init__(self, encoder: nn.Module, freeze_encoder=True, target="features", context_crop=None, target_crop=None,
-                 qkv: dict = {"channels": [8], "kernels": [3], "strides": [1], "dilation": [1], "act": "gelu", "norm": "barch", "dropout": 0.1, "causal": True}, 
-                 cross_attentnion: dict = {"num_heads":1, "position_encoding":"none", "position_on":"both", "position_scale":1.0, "attention_dropout":0.0},
-                 head: dict = {"channels": [64, 32], "kernels": [5, 5], "strides": [1], "dilation": [1], "act": "gelu", "norm": "barch", "dropout": 0.1, "causal": True},
-                 score_mode="l1", amp={"enabled": False, "dtype": torch.bfloat16}):
-        super().__init__()
-        if target not in ("features", "input", "query"):
-            raise ValueError("target must be features, query, or input")
+    def __init__(self, stride, context_crop=1, target_crop=1):
         if (context_crop is None) != (target_crop is None):
             raise ValueError("set both context_crop and target_crop, or neither")
-        
-        self.context_ratio = self._interval(context_crop)
-        self.target_ratio = self._interval(target_crop)
-        self.engine = ForecastingEngine(self.context_ratio, self.target_ratio)
+        if context_crop is None:
+            context_crop = target_crop = 1
+        if any(type(parts) is not int or parts < 1 for parts in (context_crop, target_crop)):
+            raise ValueError("context_crop and target_crop must be positive integer parts")
+        self.stride = stride
+        self.context = context_crop
+        self.target = target_crop
 
+    def raw_crops(self, window):
+        """Return half-open raw intervals with the split on the token grid."""
+        parts = self.context + self.target
+        required = self.stride * parts
+        if window < required or window % required:
+            raise ValueError(f"window {window} must be a positive multiple of {required} "
+                             f"for a {self.context}:{self.target} guided crop")
+        boundary = (window // parts) * self.context
+        return (0, boundary), (boundary, window)
+
+
+def _projection(in_dim, options):
+    """Build convolutions that preserve the backbone token grid."""
+    settings = dict(options)
+    channels = settings.pop("channels")
+    projection = StackedConvBlock(in_dim, channels, **settings)
+    if any(stride != 1 for stride in projection.strides):
+        raise ValueError("guided Q/K/V and head strides must preserve the token grid")
+    return projection
+
+
+class CrossAttentionLeWM(nn.Module):
+    """History provides key/value; the observed target crop provides query."""
+
+    def __init__(self, encoder, freeze_encoder=False, target="features",
+                 context_crop=None, target_crop=None, qkv=None,
+                 cross_attention=None, head=None, score_mode="l1", amp=None,
+                 backbone=None, freeze_backbone=False):
+        super().__init__()
+        self.backbone = backbone if backbone is not None else nn.Identity()
         self.encoder = encoder
-        if not isinstance(freeze_encoder, bool):
-            raise ValueError("freeze_encoder must be true or false")
-        self.encoder_frozen = freeze_encoder
+        self.backbone_frozen, self.encoder_frozen = freeze_backbone, freeze_encoder
+        self.backbone.requires_grad_(not freeze_backbone)
         self.encoder.requires_grad_(not freeze_encoder)
-        if freeze_encoder:
-            self.encoder.eval()
-        
+        self.train()
+        self.total_stride = getattr(self.backbone, "total_stride", 1) * encoder.total_stride
+        if target not in ("features", "query", "input"):
+            raise ValueError("target must be features, query, or input")
         self.target = target
-
-        self.query = StackedConvBlock(encoder.output_dims, qkv["channels"], kernels=qkv["kernels"], stride=qkv["stride"], dilation=qkv["dilation"], act=qkv["act"], norm=qkv["norm"], dropout=qkv["dropout"], causal=qkv["causal"]) #Trainable actions from the future
-        self.key = StackedConvBlock(encoder.output_dims, qkv["channels"], kernels=qkv["kernels"], stride=qkv["stride"], dilation=qkv["dilation"], act=qkv["act"], norm=qkv["norm"], dropout=qkv["dropout"], causal=qkv["causal"])
-        self.value = StackedConvBlock(encoder.output_dims, qkv["channels"], kernels=qkv["kernels"], stride=qkv["stride"], dilation=qkv["dilation"], act=qkv["act"], norm=qkv["norm"], dropout=qkv["dropout"], causal=qkv["causal"])
-
-        self.out_channels = {"input": encoder.channel_ladder[0], "features": encoder.output_dims, "query": qkv["channels"]}
-
-        self.predictor = nn.Sequential(
-            CrossAttention(**cross_attentnion),
-            Conv1dSamePadding(qkv["channels"], encoder.output_dims, kernel_size=1) if qkv["channels"] != encoder.output_dims else nn.Identity(),
-            StackedConvBlock(encoder.output_dims, qkv["channels"], kernels=head["kernels"], stride=head["stride"], dilation=head["dilation"], act=head["act"], norm=head["norm"], dropout=head["dropout"], causal=head["causal"]),
-            ConvBlock1d(qkv["channels"][-1], encoder.channel_ladder[0], encoder.kernels[0], encoder.enc_strides[0], act=head["act"], norm=head["norm"], dropout=head["dropout"], causal=head["caulsal"]) if target == "input" else nn.Identity(),
-        )
-
+        self.engine = ForecastingEngine(self.total_stride, context_crop, target_crop)
         self.score_mode = normalize_score_mode(score_mode)
-        self.amp = {"enabled":amp["enabled"],
-                    "dtype": torch.bfloat16 if (amp["dtype"] == "torch.bfloat16" or amp["dtype"] == torch.bfloat16) else torch.float16}
+        self.amp = dict(amp or {})
+        self.anti_collapse = "sigreg"
 
-    @staticmethod
-    def _interval(crop):
-        if crop is None:
-            return None
-        if (not isinstance(crop, (list, tuple)) or len(crop) != 2
-                or any(type(v) is not int for v in crop)
-                or not 0 <= crop[0] < crop[1]):
-            raise ValueError("crops must be integer [start, end] with 0 <= start < end")
-        return tuple(crop)
+        dim = encoder.output_dims
+        qkv_settings = {"channels": (8,), "kernels": 3, "causal": True}
+        qkv_settings.update(qkv or {})
+        self.query = _projection(dim, qkv_settings)
+        self.key = _projection(dim, qkv_settings)
+        self.value = _projection(dim, qkv_settings)
+        qkv_dim = self.query.out_channels
+
+        attention_settings = {"dropout": 0.0}
+        attention_settings.update(cross_attention or {})
+        self.attention = CrossAttention(**attention_settings)
+        if qkv_dim % self.attention.num_heads:
+            raise ValueError("Q/K/V output channels must be divisible by num_heads")
+
+        head_settings = {"channels": (64, 32), "kernels": 5, "causal": True}
+        head_settings.update(head or {})
+        hidden = _projection(qkv_dim, head_settings)
+        output_dim = qkv_dim if target == "query" else dim
+        modules = [hidden, nn.Conv1d(hidden.out_channels, output_dim, kernel_size=1)]
+        if target == "input":
+            modules.append(build_mirrored_head(encoder, backbone=backbone))
+        self.predictor = nn.Sequential(*modules)
+
+    def validate_window(self, window):
+        return self.engine.raw_crops(window)
 
     def train(self, mode=True):
         super().train(mode)
+        if self.backbone_frozen:
+            self.backbone.eval()
         if self.encoder_frozen:
             self.encoder.eval()
         return self
 
-    def encode(self, x):
-        return self.encoder(x)
+    def score_span(self, window):
+        _, target = self.validate_window(window)
+        return target
 
-    def action(self, x):
-        return self.query(x)
-
-    def prediction(self, latent, action):
-        k = self.key(latent)
-        v = self.value(latent)
-        return self.predictor({"key": k, "value": v}, action)
+    def forward(self, x):
+        context, target = self.validate_window(x.size(-1))
+        history = self.encoder(self.backbone(x[..., slice(*context)]))
+        future_input = x[..., slice(*target)]
+        future_features = self.encoder(self.backbone(future_input))
+        query = self.query(future_features)
+        attended = self.attention(query, self.key(history), self.value(history))
+        expected = {"features": future_features, "input": future_input, "query": query}[self.target]
+        return {
+            "known_latents": history,
+            "unknown_latents": future_features,
+            "latents": future_features,
+            "predicted": self.predictor(attended),
+            "action": {"act": query, "film": None, "act_output": None},
+            "targets": {"reconstruction": expected},
+            "offset": target[0],
+        }
 
     def fit(self, x):
-        history, future = self.engine(x)
+        return self(x)
 
-        zt = self.encode(history)
-        zt_f = self.encode(future)
-
-        # Action
-        act = self.action(zt_f)
-
-        # Prediction
-        pred = self.prediction(zt, act)
-        
-        target = {"features": zt_f, "input": future, "query": act}[self.target]
-        return {
-            "known_latents": zt,
-            "unknown_latents": zt_f,
-            "predicted": pred,
-            "action": act,
-            "targets": {"reconstruction": target}
-        }
-    
-    def forward(self, x):
-        history, future = self.engine(x)
-
-        zt = self.encode(history)
-        zt_f = self.encode(future)
-
-        # Action
-        act = self.action(zt_f)
-
-        # Prediction
-        pred = self.prediction(zt, act)
-        
-        target = {"features": zt_f, "input": future, "query": act}[self.target]
-        return {
-            "known_latents": zt,
-            "unknown_latents": zt_f,
-            "predicted": pred,
-            "action": act,
-            "targets": {"reconstruction": target}
-        }
-    
     @torch.no_grad()
     def score(self, x):
-        """Return only the target crop's score map, always in input timesteps."""
+        """Score the target crop only, placing one token score per raw stride cell."""
         was_training = self.training
         self.eval()
         try:
-            with torch.autocast(device_type=x.device.type, enabled=self.amp["enabled"], dtype=self.amp["dtype"]):
-                out = self(x)
-                score, _ = reconstruction_score_map(out["predicted"], out["unknown_latents"], self.score_mode)
-                return score
+            with score_autocast(x, self.amp):
+                outputs = self(x)
+            return residual_scores(
+                outputs["predicted"], outputs["targets"]["reconstruction"], self.score_mode,
+                stride=1 if self.target == "input" else self.total_stride,
+                offset=outputs["offset"],
+            )
         finally:
             self.train(was_training)
-
-    def latent_variance(self, latents):
-        z = latents
-        return z.transpose(1, 2).reshape(-1, z.size(1)).var(dim=0, unbiased=False).mean().item()

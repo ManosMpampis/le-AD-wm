@@ -1,216 +1,264 @@
-import torch
-import numpy as np
-import base64
-import csv
-import json
+"""Calibrate named evaluation plans and score held-out series."""
+
+from collections.abc import Mapping
 from copy import deepcopy
+import math
+from numbers import Integral, Real
 from pathlib import Path
-import yaml
+
+import numpy as np
 from sklearn.metrics import precision_recall_curve
 
-from metrics.metrics import combine_all_evaluation_scores
-from utils.timeseries_aggregation import TimeseriesAggregator
-from utils.common_config import get_val_dataloader
 from data.mapping_dataset import MappingDataset
+from metrics.metrics import METRIC_NAMES, combine_all_evaluation_scores
+from utils.common_config import get_val_dataloader
+from utils.decision_trace import DecisionTrace
+from utils.evaluation_artifacts import write_plan_artifacts
+from utils.timeseries_aggregation import TimeseriesAggregator, evaluation_mode
 
-def evaluation_options(config: dict) -> dict:
-    """Resolve evaluation-only YAML options without changing training windows."""
-    options = config.get("evaluation", {}) or {}
-    if not isinstance(options, dict):
-        raise ValueError("evaluation must be a YAML mapping")
-    window = int(options.get("input_window", config["wsz"]))
-    stride = int(options.get("stride", config["stride"]))
-    return {
-        "wsz": window,
-        "stride": stride,
-        "check_mask": options.get("check_mask"),
-        "latency_offset": options.get("latency_offset", 0),
-        # A final off-grid window would overlap even when stride == window.
-        "include_last_window": options.get("include_last_window", stride < window),
-    }
+
+def _positive_integer(value, name):
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _mapping(value, name):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a mapping")
+    return value
+
+
+def _covered(result):
+    return result["cover_counts"] > 0
+
+
+class EvaluationPlan:
+    def __init__(self, name, config, device):
+        self.name = name
+        self.config = dict(config)
+        self.device = device
+        self.input_window = _positive_integer(config.get("input_window"), f"{name}.input_window")
+        self.stride = _positive_integer(config.get("stride"), f"{name}.stride")
+        self.metric_window_size = _positive_integer(config.get("metric_window_size", 100),
+                                                    f"{name}.metric_window_size")
+        self.include_last = config.get("include_last_window", False)
+        self.require_non_overlap = config.get("require_non_overlap", False)
+        if not isinstance(self.include_last, bool) or not isinstance(self.require_non_overlap, bool):
+            raise ValueError(f"{name} window policy must use boolean switches")
+        label = _mapping(config.get("label", {}), f"{name}.label")
+        self.label_rule = label.get("rule", "any")
+        self.label_threshold = label.get("threshold")
+        if self.label_rule == "count":
+            self.label_threshold = _positive_integer(self.label_threshold, f"{name}.label.threshold")
+        elif self.label_rule == "percent":
+            threshold = self.label_threshold
+            if isinstance(threshold, bool) or not isinstance(threshold, Real) or not 0 < threshold <= 1:
+                raise ValueError(f"{name}.label.threshold must be a fraction in (0, 1]")
+        elif self.label_rule != "any":
+            raise ValueError(f"{name}.label.rule must be any, count or percent")
+        self.aggregator()  # Validate score placement and reduction without scoring.
+
+    def aggregator(self):
+        return TimeseriesAggregator(
+            self.input_window,
+            axis=self.config.get("axis", "timestep"),
+            crop=self.config.get("crop"),
+            latency_offset=self.config.get("latency_offset", 0),
+            reduction=self.config.get("reduction"),
+            require_non_overlap=self.require_non_overlap,
+            device=self.device,
+        )
+
+    def dataset(self, series):
+        return MappingDataset(series, self.input_window, self.stride, self.include_last)
+
+    def add_labels(self, result, dataset):
+        keep = _covered(result)
+        labels = np.zeros(len(keep), dtype=np.uint8)
+        labels[keep] = dataset.labels_for(result["intervals"][keep], self.label_rule, self.label_threshold)
+        result["labels"] = labels
+        return result
 
 
 class Evaluator:
-    def __init__(self, device, logger, config: dict):
-        self.logger = logger
+    """Use the same named plan geometry for calibration, final scoring and live replay."""
+
+    def __init__(self, config, *, device="cpu", logger=None):
+        self.config = deepcopy(_mapping(config, "configuration"))
+        options = _mapping(self.config.get("evaluator", self.config), "evaluator")
         self.device = device
-        self.loader_config = {"batch_size": config.pop("batch_size", 1), "num_workers": 0}
-        self.vus_window_size = config.pop("vus_window_size",100)
-        self.plans = {name: self._plan(plan) for name, plan in config.items()}
-        self.train_scores = {}
-        self.threshold = {
-            name: {source: {"threshold": 0, "quantile": 0} for source in ("calibrate", "oracle")}
-            for name in self.plans
-        }
+        self.logger = logger
+        self.batch_size = _positive_integer(options.get("batch_size", 64), "evaluator.batch_size")
+        self.quantile = options.get("calibration_quantile", .99)
+        if isinstance(self.quantile, bool) or not isinstance(self.quantile, Real) or not 0 <= self.quantile <= 1:
+            raise ValueError("calibration_quantile must be in [0, 1]")
+        self.metrics = options.get("metrics")
+        if self.metrics is not None and (
+            not isinstance(self.metrics, (list, tuple)) or any(not isinstance(m, str) for m in self.metrics)
+        ):
+            raise ValueError("metrics must be a list of metric names or null")
+        if self.metrics is not None and set(self.metrics) - METRIC_NAMES:
+            raise ValueError(f"unknown evaluation metrics: {sorted(set(self.metrics) - METRIC_NAMES)}")
+        self.artifact_options = _mapping(options.get("artifacts", {}), "evaluator.artifacts")
+        plans = _mapping(options.get("plans"), "evaluator.plans")
+        self.plans = {}
+        for name, plan in plans.items():
+            if (not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name
+                    or "\\" in name or "\0" in name):
+                raise ValueError("plan names must be single directory names")
+            plan = _mapping(plan, name)
+            if plan.get("enabled", True):
+                self.plans[name] = EvaluationPlan(name, plan, self.device)
+        if not self.plans:
+            raise ValueError("configure at least one enabled evaluation plan")
+        self.calibration = {}
+        self.aggregated = {}
+        self.results = {}
+        self.live_results = {}
+        self.traces = {}
+        self.artifacts = {}
 
-    def _plan(self, config):
-        eval_config = {
-            "latency": config.get("latency", 0),
-            "true_target_policy": config.get("true_target_policy", "count"),
-            "true_target_window": config.get("true_target_window", (0, 1)),
-            "true_target_threshold": config.get("true_target_threshold", 1),
-            "wsz": config.get("eval_wsz"),
-            "stride": config.get("eval_stride"),
-        }
-        aggregator_config = {"device": self.device, **config["aggregator"]}
-        return {
-            "aggregator": TimeseriesAggregator(**aggregator_config),
-            "data_wrapper": MappingDataset(aggregator_config, **eval_config),
-        }
+    def _loader(self, dataset):
+        return get_val_dataloader({"num_workers": 0, "batch_size": self.batch_size}, dataset)
 
-    def _score_plan(self, model, dataset, plan):
-        plan["data_wrapper"].assign_dataset(dataset)
-        dataloader = get_val_dataloader(self.loader_config, plan["data_wrapper"])
-        scores = plan["aggregator"].evaluate_ts(model, dataloader)
-        counts = plan["aggregator"].counts
-        covered = counts > 0 if plan["aggregator"].per_window else np.ones_like(counts, dtype=bool)
-        return scores[covered], covered
-    
-    def calibrate(self, model, dataset, quantile):
+    def check_plans(self, model, *series):
         for name, plan in self.plans.items():
-            scores, _ = self._score_plan(model, dataset, plan)
-            threshold = float(np.quantile(scores, quantile))
-            self.train_scores[name] = np.sort(scores)
-            self.threshold[name]["calibrate"] = {"threshold": threshold, "quantile": float(quantile)}
+            aggregator = plan.aggregator()
+            start, end = model.score_span(plan.input_window)
+            left, right = max(start, aggregator.crop[0]), min(end, aggregator.crop[1])
+            if left >= right:
+                raise ValueError(f"{name} crop does not intersect model score span")
+            for dataset in series:
+                starts = plan.dataset(dataset).starts
+                if not starts:
+                    raise ValueError(f"{name} needs {plan.input_window} rows, found {len(dataset.data)}")
+                if plan.require_non_overlap and np.any(np.diff(starts) < right - left):
+                    raise ValueError(f"{name} requires non-overlapping scored windows")
 
-    def _oracle_threshold(self, scores: np.ndarray, targets: np.ndarray, name: str = None) -> float:
-        if np.any(targets):
-            precision, recall, thresholds = precision_recall_curve(targets, scores)
-            precision, recall = precision[:-1], recall[:-1]
-            total = precision + recall
-            f1 = np.divide(2 * precision * recall, total, out=np.zeros_like(total), where=total > 0)
-            threshold = float(thresholds[np.argmax(f1)])
-        else:
-            threshold = float(np.nextafter(scores.max(), np.inf))
-        if name is not None:
-            train_scores = self.train_scores.get(name)
-            quantile = 0.0
-            if train_scores is not None:
-                ranks = np.linspace(0, 1, len(train_scores))
-                quantile = float(np.interp(threshold, train_scores, ranks))
-            self.threshold[name]["oracle"] = {"threshold": threshold, "quantile": quantile}
-        return threshold
+    def _score_plan(self, model, series, plan, split):
+        dataset = plan.dataset(series)
+        result = plan.aggregator().evaluate_ts(model, self._loader(dataset))
+        if not _covered(result).any():
+            raise ValueError(f"evaluation plan {plan.name!r} has no covered {split} scores "
+                             f"({len(dataset.data)} timesteps, input window {plan.input_window})")
+        return plan.add_labels(result, dataset)
 
-    def __call__(self, model, dataset):
-        evaluation_metrics = {}
+    def calibrate(self, model, train_dataset):
+        """Fit quantile thresholds on the normalized training split."""
+        self.calibration = {}
+        fitted = {}
         for name, plan in self.plans.items():
-            scores, _ = self._score_plan(model, dataset, plan)
-            targets = plan["data_wrapper"].get_target_ts()
+            result = self._score_plan(model, train_dataset, plan, "training")
+            scores = result["scores"][_covered(result)]
+            fitted[name] = {"threshold": float(np.quantile(scores, self.quantile)),
+                            "quantile": float(self.quantile), "source": "training_split",
+                            "covered_count": int(scores.size)}
+        self.calibration = fitted
+        return deepcopy(fitted)
 
-            evaluation_metrics[name] = {
-                "calibrated": combine_all_evaluation_scores(scores, targets, self.threshold[name]["calibrate"]["threshold"], self.vus_window_size),
-                "oracle": combine_all_evaluation_scores(scores, targets, self._oracle_threshold(scores, targets, name), self.vus_window_size),
-            }
-        
-        return evaluation_metrics
-
-    def running_evaluator(self, model, dataset):
-        for name, plan in self.plans.items():
-            plan.aggregator.reset()
-            check_dataset = plan.data_transform(dataset)
-            dataloader = get_val_dataloader(check_dataset)
-            for i, batch in enumerate(dataloader):
-                score = plan.aggregator(model, batch) #TODO: think what we need for running score, maybe check only the self.width output
-                target = batch["target"]
-                evaluation_metrics = combine_all_evaluation_scores(score, target, self.threshold[name], self.vus_window_size) #TODO: keep a running metrics evaluation and or scores for "live" view, what else need to be logged
-                self.logger.metrics_summary(f"running/{name}/calibrated", evaluation_metrics, i)
-
-    def _artifact_root(self, directory, epoch):
-        for name in self.plans:
-            if name in (".", "..") or Path(name).name != name or "\\" in name or "\0" in name:
-                raise ValueError("artifact mode names must be single directory names")
-        if directory is None:
-            directory = self.artifact_options["output_dir"]
-        if directory is None:
-            root = self.config.get("tag_dir") or self.config.get("jepa_dir")
-            if root is None:
-                raise ValueError("set evaluator.artifacts.output_dir or pass output_dir to export artifacts")
-            directory = Path(root) / "evaluation"
-        directory = Path(directory).expanduser().resolve()
-        if epoch is not None:
-            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
-                raise ValueError("artifact epoch must be a nonnegative integer or None")
-            directory /= f"epoch_{epoch:06d}"
-        return directory
-
-    def write_artifacts(self, output_dir=None, epoch=None):
-        """Export the latest evaluation, with no model calls or metric recomputation.
-
-        Each mode directory contains scores.csv (covered test outputs, original
-        half-open intervals, counts and both >= predictions), metrics.csv (one
-        row per threshold source), and report.html. CSV/HTML can be disabled
-        independently in evaluator.artifacts. Passing epoch adds an epoch
-        directory; automatic exports use the evaluate() epoch.
-        """
-        if not self.results or self.results.keys() != self.plans.keys():
-            raise ValueError("complete an evaluation before exporting artifacts")
-        root = self._artifact_root(output_dir, epoch)
-        paths = {}
-        for name, metrics in self.results.items():
-            result = self.aggregated[name]["test"]
-            keep = result["cover_counts"] > 0
-            values = {key: result[key][keep] for key in
-                      ("scores", "labels", "indices", "intervals", "cover_counts")}
-            predictions = {source: (values["scores"] >= values_["threshold"]).astype(np.uint8)
-                           for source, values_ in metrics.items()}
-            directory = root / name
-            files = {}
-            if self.artifact_options["csv"] or self.artifact_options["html"]:
-                directory.mkdir(parents=True, exist_ok=True)
-            if self.artifact_options["csv"]:
-                path = directory / "scores.csv"
-                with path.open("w", newline="", encoding="utf-8") as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(("axis", "index", "start", "end", "score", "label", "cover_count",
-                                     "calibrated_prediction", "oracle_prediction"))
-                    for i, score in enumerate(values["scores"]):
-                        start, end = values["intervals"][i]
-                        writer.writerow((result["axis"], int(values["indices"][i]), int(start), int(end),
-                                         float(score), int(values["labels"][i]), int(values["cover_counts"][i]),
-                                         int(predictions["calibrated"][i]), int(predictions["oracle"][i])))
-                files["scores_csv"] = str(path)
-                path = directory / "metrics.csv"
-                fields = list(dict.fromkeys(key for row in metrics.values() for key in row))
-                with path.open("w", newline="", encoding="utf-8") as stream:
-                    writer = csv.DictWriter(stream, fieldnames=["threshold_source", *fields])
-                    writer.writeheader()
-                    writer.writerows({"threshold_source": source, **row} for source, row in metrics.items())
-                files["metrics_csv"] = str(path)
-            if self.artifact_options["html"]:
-                path = directory / "report.html"
-                self._write_report(path, name, result["axis"], values, predictions, metrics)
-                files["html"] = str(path)
-            paths[name] = files
-        self.artifacts = paths
-        return deepcopy(paths)
+    def _thresholds(self, calibration):
+        calibration = _mapping(self.calibration if calibration is None else calibration, "calibration")
+        if calibration.keys() != self.plans.keys():
+            raise ValueError("calibration must supply one threshold for every configured plan")
+        thresholds = {}
+        for name, item in calibration.items():
+            value = _mapping(item, f"{name} calibration").get("threshold")
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                raise ValueError(f"{name} calibration must supply a finite threshold")
+            thresholds[name] = float(value)
+        return thresholds
 
     @staticmethod
-    def _write_report(path, name, axis, values, predictions, metrics):
-        def packed(array, dtype):
-            return base64.b64encode(np.asarray(array, dtype=dtype).tobytes()).decode("ascii")
+    def _oracle_threshold(scores, targets):
+        if not targets.any():
+            # Pick the next representable value so a score tied at the maximum stays normal.
+            return math.nextafter(float(scores.max()), math.inf)
+        precision, recall, thresholds = precision_recall_curve(targets, scores)
+        precision, recall = precision[:-1], recall[:-1]
+        total = precision + recall
+        f1 = np.divide(2 * precision * recall, total, out=np.zeros_like(total), where=total > 0)
+        return float(thresholds[np.argmax(f1)])
 
-        def json_value(value):
-            if isinstance(value, dict):
-                return {key: json_value(item) for key, item in value.items()}
-            if isinstance(value, np.generic):
-                value = value.item()
-            if isinstance(value, float) and not np.isfinite(value):
-                # Preserve infinite thresholds; undefined metrics are null.
-                return None if np.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
-            return value
-
-        payload = {
-            "name": name, "axis": axis, "prediction_operator": ">=",
-            "metrics": json_value(metrics),
-            "arrays": {
-                "indices": packed(values["indices"], "<f8"),
-                "scores": packed(values["scores"], "<f4"),
-                "labels": packed(values["labels"], "u1"),
-                "intervals": packed(values["intervals"], "<f8"),
-                "counts": packed(values["cover_counts"], "<u4"),
-                **{source: packed(prediction, "u1") for source, prediction in predictions.items()},
-            },
+    def _compute_metrics(self, result, plan, threshold):
+        keep = _covered(result)
+        scores, labels = result["scores"][keep], result["labels"][keep]
+        intervals = result["intervals"][keep]
+        has_gaps = (not keep.all() or np.any(intervals[1:, 0] > intervals[:-1, 1])
+                    or intervals[0, 0] > 0 or intervals[-1, 1] < result["input_intervals"][-1, 1])
+        if self.logger is not None and has_gaps:
+            self.logger.log(f"Warning: {plan.name} has gaps in score coverage. Metrics use the covered observations.")
+        oracle = self._oracle_threshold(scores, labels)
+        return {
+            source: {
+                "threshold": value,
+                **combine_all_evaluation_scores(scores, labels, value, plan.metric_window_size,
+                                                metrics=self.metrics),
+            }
+            for source, value in (("calibrated", threshold), ("oracle", oracle))
         }
-        encoded = base64.b64encode(json.dumps(payload, allow_nan=False).encode("utf-8")).decode("ascii")
-        template = Path(__file__).with_name("evaluation_report.html").read_text(encoding="utf-8")
-        path.write_text(template.replace("__EVALUATION_DATA__", encoded), encoding="utf-8")
+
+    def running_evaluator(self, model, dataset, *, calibration=None):
+        """Replay each complete window in chronological order with independent plan state."""
+        thresholds = self._thresholds(calibration)
+        snapshots, traces = {}, {}
+        with evaluation_mode(model):
+            for name, plan in self.plans.items():
+                mapped = plan.dataset(dataset)
+                aggregator = plan.aggregator()
+                aggregator.reset(len(mapped.data), len(mapped))
+                trace = DecisionTrace(name, aggregator.axis, mapped.targets, thresholds[name])
+                for batch in self._loader(mapped):
+                    for index, affected in aggregator.update(model, batch):
+                        labels = mapped.labels_for(aggregator.intervals[affected],
+                                                   plan.label_rule, plan.label_threshold)
+                        trace.record(aggregator, index, affected, labels)
+                snapshot = plan.add_labels(aggregator.result(), mapped)
+                snapshot["decisions"] = _covered(snapshot) & (snapshot["scores"] >= thresholds[name])
+                snapshots[name] = snapshot
+                traces[name] = trace.result()
+        self.live_results, self.traces = snapshots, traces
+        return snapshots
+
+    def evaluate(self, model, dataset, *, calibration=None, live=True, output_dir=None, epoch=None):
+        """Score test data against fixed thresholds and optionally replay the live pass."""
+        self.aggregated, self.results, self.live_results, self.traces, self.artifacts = {}, {}, {}, {}, {}
+        thresholds = self._thresholds(calibration)
+        aggregated, results = {}, {}
+        for name, plan in self.plans.items():
+            snapshot = self._score_plan(model, dataset, plan, "test")
+            snapshot["decisions"] = _covered(snapshot) & (snapshot["scores"] >= thresholds[name])
+            aggregated[name] = {"test": snapshot}
+            results[name] = self._compute_metrics(snapshot, plan, thresholds[name])
+        if live:
+            self.running_evaluator(model, dataset, calibration=calibration)
+        self.aggregated, self.results = aggregated, results
+        if output_dir is not None or self.artifact_options.get("enabled", False):
+            self.write_artifacts(output_dir, epoch)
+        return results
+
+    __call__ = evaluate
+
+    def write_artifacts(self, output_dir=None, epoch=None):
+        """Export the latest completed evaluation without running the model again."""
+        if not self.results:
+            raise ValueError("complete an evaluation before exporting artifacts")
+        if output_dir is None:
+            output_dir = self.artifact_options.get("output_dir")
+        if output_dir is None:
+            run_dir = self.config.get("tag_dir") or self.config.get("jepa_dir")
+            if run_dir is None:
+                raise ValueError("set evaluator.artifacts.output_dir or pass output_dir to export artifacts")
+            output_dir = Path(run_dir) / "evaluation"
+        root = Path(output_dir).expanduser().resolve()
+        if epoch is not None:
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+                raise ValueError("artifact epoch must be a nonnegative integer")
+            root /= f"epoch_{epoch:06d}"
+        self.artifacts = {
+            name: write_plan_artifacts(root / name, name, self.aggregated[name]["test"],
+                                       values, self.artifact_options, trace=self.traces.get(name),
+                                       label_rule=self.plans[name].label_rule)
+            for name, values in self.results.items()
+        }
+        return deepcopy(self.artifacts)

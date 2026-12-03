@@ -86,11 +86,11 @@
   const root = document.getElementById('decision-trace');
   const encodedTrace = '__TRACE_BASE64__';
   if (encodedTrace === '__TRACE_BASE64__') {
-    root.innerHTML = '<h2>Decision dynamics</h2><p>Generate a populated page with RunningScorer.save_decision_trace_html(path).</p>';
+    root.innerHTML = '<h2>Decision dynamics</h2><p>Open an exported evaluation replay.</p>';
     return;
   }
-  const trace = JSON.parse(atob(encodedTrace));
-  const finalView = Boolean(trace.final_view);
+  const trace = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(encodedTrace), c => c.charCodeAt(0))));
+  const finalView = Boolean(trace.final_view), windowAxis = trace.axis === 'window';
   const $ = selector => root.querySelector(selector);
   const slider = $('#decision-step'), focusInput = $('#decision-focus'), focusSlider = $('#decision-focus-slider');
   const seriesSvg = $('#decision-series'), evolutionSvg = $('#decision-evolution');
@@ -118,7 +118,15 @@
     return lo > 0 && timestep < truth[lo - 1][1];
   };
   const positions = finalView ? updates[0].indices : [...new Set(updates.flatMap(update => update.indices))].sort((a, b) => a - b);
+  if (!positions.length) return;
   const scoreLabel = trace.score_label || 'Mean score';
+  if (!finalView && trace.title) root.querySelector('h2').textContent = trace.title + ' — anomaly decision replay';
+  if (windowAxis) {
+    root.querySelector('label[for="decision-focus"]').textContent = 'Selected scored window start';
+    const charts = root.querySelectorAll('.decision-chart h3');
+    charts[1].textContent = 'Current score by scored window start';
+    charts[2].textContent = 'Selected window output';
+  }
   if (finalView) {
     document.title = trace.title + ' — anomaly scores';
     root.querySelector('h2').textContent = trace.title + ' — final anomaly scores';
@@ -207,7 +215,7 @@
   const pad = Math.max((ymax - ymin) * .1, Math.abs(ymax) * .01, 1e-6);
   const yExtent = [ymin - pad, ymax + pad];
   const views = {series: null, evolution: null};
-  const domains = {series: finalView ? [0, trace.series_length] : [positions[0], positions.at(-1) + 1], evolution: [1, 1]};
+  const domains = {series: [0, trace.series_length ?? positions.at(-1) + 1], evolution: [1, 1]};
   let lastFocus = null, checking = null;
   function fit(view, domain) {
     if (!view || domain[0] === domain[1]) return [...domain];
@@ -283,9 +291,9 @@
       else { if (point.y < pair[0].y) pair[0] = point; if (point.y > pair[1].y) pair[1] = point; }
     }
     const kept = new Map();
-    for (const pair of bins.values()) for (const point of pair) kept.set(point.x, point);
+    for (const pair of bins.values()) for (const point of pair) kept.set(point.outputIndex ?? point.x, point);
     const focused = allVisible.find(point => point.timestep === selected);
-    if (focused) kept.set(focused.x, focused);
+    if (focused) kept.set(focused.outputIndex ?? focused.x, focused);
     const visible = [...kept.values()].sort((a, b) => a.x - b.x);
     const path = visible.map((point, i) =>
       `${i && (finalView || point.x - visible[i - 1].x === 1) ? 'L' : 'M'}${sx(point.x)},${sy(point.y)}`).join(' ');
@@ -295,7 +303,7 @@
         'data-timestep': point.timestep, 'data-arrival': point.arrival,
         fill: color(point.decision ? '--viz-series-4' : '--viz-series-3')}, content);
       element('title', {}, mark).textContent =
-        `${finalView ? 'Sample' : 'Timestep'} ${point.timestep}: score ${Number(point.y).toPrecision(6)}, predicted ${point.decision ? 'anomaly' : 'normal'}; ground truth: ${hasTruth ? (isAnomaly(point.timestep) ? 'anomaly' : 'normal') : 'unavailable'}${finalView ? '' : `; arrival ${point.arrival}, ${point.count} contributions`}`;
+        `${windowAxis ? `Window ${point.outputIndex}, scored start` : 'Timestep'} ${point.timestep}: score ${Number(point.y).toPrecision(6)}, predicted ${point.decision ? 'anomaly' : 'normal'}; target: ${hasTruth ? ((point.label ?? isAnomaly(point.timestep)) ? 'anomaly' : 'normal') : 'unavailable'}${finalView ? '' : `; arrival ${point.arrival}, ${point.count} contributions`}`;
     }
     if (boundaries.length === 2) element('rect', {
       class: 'checking-region', x: sx(boundaries[0]), y: plot.top,
@@ -363,35 +371,46 @@
     if (finalView) { renderFinal(); return; }
     const step = Number(slider.value), arrival = updates[step];
     const first = arrival.indices[0], last = arrival.indices.at(-1);
-    if (first === undefined) return;
-    checking = [arrival.checking_start ?? first, arrival.checking_end ?? last + 1];
-    for (const control of [focusInput, focusSlider]) { control.min = first; control.max = last; }
-    let focus = Math.max(first, Math.min(last, Math.round(Number(focusInput.value) || first)));
-    if (finalView) focus = positions.reduce((nearest, position) =>
-      Math.abs(position - focus) < Math.abs(nearest - focus) ? position : nearest, positions[0]);
-    focusInput.value = focus; focusSlider.value = focus;
+    const hasScores = first !== undefined;
+    checking = hasScores ? [arrival.checking_start ?? first, arrival.checking_end ?? last + 1] : [];
+    for (const control of [focusInput, focusSlider]) {
+      control.disabled = !hasScores;
+      control.min = first ?? 0; control.max = last ?? 0;
+    }
+    $('#decision-series-checking').disabled = !hasScores;
+    const focus = hasScores ? Math.max(first, Math.min(last, Math.round(Number(focusInput.value) || first))) : null;
+    if (hasScores) { focusInput.value = focus; focusSlider.value = focus; }
     if (focus !== lastFocus) { views.evolution = null; lastFocus = focus; }
     const state = new Map(), evolution = [];
+    const focusIndex = windowAxis ? arrival.output_indices?.[0] : focus;
     for (let i = 0; i <= step; i++) {
       const update = updates[i];
       update.indices.forEach((index, offset) => {
-        const point = {x: index, timestep: index, arrival: i + 1, y: update.scores[offset],
-          count: update.counts[offset], decision: update.decisions?.[offset] || false};
-        state.set(index, point);
-        if (index === focus) evolution.push({...point, x: i + 1});
+        const outputIndex = update.output_indices?.[offset] ?? index;
+        const point = {x: index, timestep: index, outputIndex, arrival: i + 1, y: update.scores[offset],
+          count: update.counts[offset], decision: update.decisions?.[offset] || false,
+          label: update.labels?.[offset]};
+        state.set(outputIndex, point);
+        if (outputIndex === focusIndex) evolution.push({...point, x: i + 1});
       });
     }
-    domains.evolution = [evolution[0].x, evolution.at(-1).x];
-    const total = trace.scope?.total_windows || updates.length;
-    $('#decision-step-label').textContent = `${step + 1} / ${updates.length} · input [${arrival.window_start}, ${arrival.window_end}) · checking [${checking[0]}, ${checking[1]})`
-      + (total > updates.length ? ` · first ${updates.length} of ${total} windows` : '');
-    const focused = state.get(focus);
-    $('#decision-current').textContent = `${finalView ? 'Sample' : 'Timestep'} ${focus}: score ${Number(focused.y).toPrecision(6)} · predicted ${focused.decision ? 'anomaly' : 'normal'}${finalView ? '' : ` · ${focused.count} contributions`} · ground truth: ${hasTruth ? (isAnomaly(focus) ? 'anomaly' : 'normal') : 'unavailable'}`;
-    $('#decision-evolution-help').textContent = `Timestep ${focus} in the current checking window: each point shows its updated running mean after a contributing arrival. Other arrivals are excluded; the threshold is fixed.`;
-    seriesSvg.dataset.checkStart = checking[0]; seriesSvg.dataset.checkEnd = checking[1];
-    draw(seriesSvg, [...state.values()].sort((a, b) => a.x - b.x), domains.series, 'series', focus, truth, finalView ? [] : checking);
-    const bands = hasTruth && isAnomaly(focus) ? [[domains.evolution[0] - .5, domains.evolution[1] + .5]] : [];
-    if (!finalView) draw(evolutionSvg, evolution, domains.evolution, 'evolution', null, bands);
+    domains.evolution = evolution.length ? [evolution[0].x, evolution.at(-1).x] : [1, 1];
+    const changed = arrival.changed_output_indices?.length ?? 0;
+    $('#decision-step-label').textContent = `${step + 1} / ${updates.length} · input [${arrival.window_start}, ${arrival.window_end}) · available at ${arrival.available_at ?? arrival.window_end}`
+      + (hasScores ? ` · scored [${checking[0]}, ${checking[1]}) · ${changed} new or revised decisions` : ' · outside the scored series');
+    const focused = state.get(focusIndex);
+    $('#decision-current').textContent = focused
+      ? `${windowAxis ? `Window ${focusIndex}, scored start` : 'Timestep'} ${focus}: score ${Number(focused.y).toPrecision(6)} · predicted ${focused.decision ? 'anomaly' : 'normal'} · ${focused.count} contributions · target: ${(focused.label ?? isAnomaly(focus)) ? 'anomaly' : 'normal'}`
+      : 'This arrival produced no covered scores.';
+    $('#decision-evolution-help').textContent = windowAxis
+      ? 'Each window produces one decision for its scored span.'
+      : 'Each point shows the running mean at this timestep after a contributing arrival. The threshold is fixed.';
+    seriesSvg.dataset.checkStart = checking[0] ?? '';
+    seriesSvg.dataset.checkEnd = checking[1] ?? '';
+    draw(seriesSvg, [...state.values()].sort((a, b) => a.x - b.x), domains.series, 'series', focus, truth, checking);
+    const bands = focused && (focused.label ?? isAnomaly(focus))
+      ? [[domains.evolution[0] - .5, domains.evolution[1] + .5]] : [];
+    draw(evolutionSvg, evolution, domains.evolution, 'evolution', null, bands);
   }
   let scheduled = false;
   function scheduleRender() {

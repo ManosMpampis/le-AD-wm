@@ -1,9 +1,6 @@
-import os
 from copy import deepcopy
 from pathlib import Path
 import yaml
-from easydict import EasyDict
-from utils.utils import mkdir_if_missing as mkdir
 
 
 DEFAULT_VERSION = "default"
@@ -50,89 +47,102 @@ def load_experiment_config(path, _parents=()):
         resolved = merge_config(resolved, load_experiment_config(path.parent / parent, (*_parents, path)))
     return merge_config(resolved, config)
 
-def model_path(root_dir, config, fname, version):
-    tag = config.get("tag", "")
-    return os.path.join(experiment_base_dir(root_dir, config, fname, version), f"{tag}", "model.pth.tar")
-
-def dataset_output_dir(root_dir, config):
-    """Optional experiment group directly below the dataset output directory."""
-    base = os.path.join(root_dir, config["train_db_name"])
-    group = config.get("experiment_version")
-    if group is not None:
-        base = os.path.join(base, validate_experiment_name(group, "experiment_version"))
-    return base
-
-def experiment_base_dir(root_dir, config, fname, version):
-    """Tags identify stable paths; explicit named versions add a run directory."""
-    version = DEFAULT_VERSION if version is None else version
-    validate_experiment_name(version, "version")
-    dataset_dir = dataset_output_dir(root_dir, config)
-    run_parts = [] if version == DEFAULT_VERSION else [version]
-    # Single-series datasets need no repeated dataset identifier. Machine
-    # datasets retain their file component to isolate weights and reports.
-    series_parts = [] if fname == config["train_db_name"] else [fname]
-    if config.get("framework"):
-        framework = validate_experiment_name(config["framework"], "framework")
-        experiment = validate_experiment_name(config.get("experiment_name", "default"), "experiment_name")
-        validate_experiment_name(version, "version")
-        validate_experiment_name(fname, "fname")
-        if config.get("phase1_experiment") is not None or framework == "lewm_encoder":
-            encoder = validate_experiment_name(
-                config.get("phase1_experiment", experiment), "phase1_experiment")
-            if framework in ("lewm", "lewm_encoder"):
-                branch = ["phase1"]
-            elif framework in ("reconstruction", "lewm_reconstruction"):
-                branch = ["reconstruction", experiment]
-            elif framework in ("cross_attention", "lewm_cross_attention"):
-                branch = ["cross_attention", experiment]
-            else:
-                raise ValueError(f"framework {framework} cannot use phase1_experiment")
-            return os.path.join(dataset_dir, "lewm_encoder",
-                                encoder, *branch, *run_parts, *series_parts)
-        return os.path.join(dataset_dir, framework, experiment, *run_parts, *series_parts)
-    return os.path.join(dataset_dir, *run_parts, *series_parts)
+def _integer(value, field, minimum=1):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    return value
 
 
-def create_config(config_file_env, config_file_exp, fname, version=None, update_dictionary=None,
-                  *, output_dir=None):
-    # Config for environment path
-    with open(config_file_env, 'r') as stream:
-        root_dir = yaml.safe_load(stream)['root_dir']
-   
-    config = load_experiment_config(config_file_exp)
-    
-    cfg = EasyDict()
-   
-    # Copy
-    for k, v in config.items():
-        cfg[k] = v
+def _phase_config(shared, override, phase, index, base_dir):
+    from models import ENCODER_REGISTRY, FRAMEWORK_REGISTRY
 
-    for k, v in (update_dictionary or {}).items():
-        cfg[k] = v
+    if not isinstance(override, dict):
+        raise ValueError(f"phase {phase!r} must be a mapping")
+    resolved = merge_config(shared, override)
+    if "name" not in resolved["data"]:
+        raise ValueError("configure data.name")
+    data = resolved["data"]
+    for key in ("wsz", "stride"):
+        _integer(data.get(key), f"{phase}.data.{key}")
+    for key, default, minimum in (
+        ("epochs", None, 1), ("batch_size", 32, 1), ("num_workers", 0, 0),
+        ("seed", 4, 0), ("save_every", 1, 0), ("eval_every", 0, 0),
+    ):
+        resolved[key] = _integer(resolved.get(key, default), f"{phase}.{key}", minimum)
+    if "validation_seed" in resolved:
+        _integer(resolved["validation_seed"], f"{phase}.validation_seed", 0)
 
-    cfg["framework"]["amp"] = cfg.get("amp")
-    fname = fname or cfg.get("fname") or cfg["train_db_name"]
-    
-    # Set paths for pretext task (These directories are needed in every stage)
-    version = DEFAULT_VERSION if version is None else version
-    base_dir = str(output_dir) if output_dir is not None else experiment_base_dir(root_dir, cfg, fname, version)
-    
-    mkdir(base_dir)
-    cfg['version'] = version
-    cfg['experiment_dir'] = base_dir
-    cfg['fname'] = fname
+    framework = resolved.get("framework")
+    if not isinstance(framework, dict) or framework.get("name") not in FRAMEWORK_REGISTRY:
+        raise ValueError(f"{phase}.framework.name must select one of {', '.join(FRAMEWORK_REGISTRY)}")
+    encoder = framework.setdefault("encoder", {})
+    if not isinstance(encoder, dict) or encoder.get("name", "resnet") not in ENCODER_REGISTRY:
+        raise ValueError(f"{phase}.framework.encoder.name must select a registered encoder")
+    legacy_freeze = framework.pop("freeze_encoder", encoder.get("Freeze", False))
+    encoder.setdefault("Freeze", legacy_freeze)
+    encoder.setdefault("Pretrain", False)
+    for key in ("Pretrain", "Freeze"):
+        if type(encoder[key]) is not bool:
+            raise ValueError(f"{phase}.framework.encoder.{key} must be true or false")
+    if legacy_freeze != encoder["Freeze"]:
+        raise ValueError("conflicting encoder freeze settings")
 
-    tag = cfg.get('tag_jepa', None)
-    cfg['tag'] = ("_"+tag) if tag else ""
-    tag_dir = base_dir if output_dir is not None else os.path.join(base_dir, cfg['tag'])
-    mkdir(tag_dir)
-    cfg['tag_dir'] = tag_dir
-    cfg['checkpoint'] = os.path.join(cfg['tag_dir'], 'checkpoint.pth.tar')
-    cfg['model'] = os.path.join(cfg['tag_dir'], 'model.pth.tar')
-    cfg['model_best'] = os.path.join(cfg['tag_dir'], "model_best_eval.pth.tar")
-    cfg['calibration_path'] = os.path.join(cfg['tag_dir'], 'calibration.json')
-    cfg['scores_path'] = os.path.join(cfg['tag_dir'], 'scores.npz')
-    cfg['metrics_path'] = os.path.join(cfg['tag_dir'], 'metrics.json')
-        
-    cfg["framework"]["ecoder"]["window_size"] = cfg["wsz"]
-    return cfg
+    amp = resolved.get("amp", False)
+    if isinstance(amp, bool):
+        amp = {"enabled": amp}
+    if not isinstance(amp, dict) or type(amp.get("enabled", False)) is not bool:
+        raise ValueError("amp must be a boolean or a mapping with a boolean enabled field")
+    if amp.get("dtype", "torch.bfloat16") not in {"torch.bfloat16", "torch.float16"}:
+        raise ValueError("amp.dtype must be torch.bfloat16 or torch.float16")
+    resolved["amp"] = amp
+    if framework["name"] in ("lewm", "lewm_guided_forecasting"):
+        framework.setdefault("amp", amp)
+
+    for key, default in (("optimizer", {"name": "adamw"}), ("scheduler", {"name": "constant"})):
+        resolved.setdefault(key, default)
+    for key in ("criterion", "optimizer", "scheduler"):
+        if not isinstance(resolved.get(key), dict) or not resolved[key].get("name"):
+            raise ValueError(f"{phase}.{key}.name is required")
+    resolved.update(phase=phase, phase_index=index, dir=str(base_dir))
+    return resolved
+
+
+def create_config(config_file_env, config_file_exp, fname=None, version=None,
+                  update_dictionary=None, *, output_dir=None, data_root=None):
+    """Resolve an ordered experiment and phase directories without creating files."""
+    config = merge_config(load_experiment_config(config_file_exp), update_dictionary or {})
+    env = load_experiment_config(config_file_env) if config_file_env else {}
+    experiment = validate_experiment_name(config.get("experiment_name"), "experiment_name")
+    version = validate_experiment_name(version or config.get("version", DEFAULT_VERSION), "version")
+    if not isinstance(config.get("data"), dict) or "name" not in config["data"]:
+        raise ValueError("configure data.name")
+    data = config["data"]
+    dataset = validate_experiment_name(data["name"], "data.name")
+    if fname:
+        data["fname"] = fname
+    series = validate_experiment_name(data.get("fname", dataset), "data.fname")
+    if data_root is not None:
+        data["root"] = str(data_root)
+    if data.get("root") is not None:
+        data["root"] = str(Path(data["root"]).expanduser().resolve())
+    output_root = Path(config.get("output_root", env.get("root_dir", "results")))
+    base = Path(output_dir) if output_dir is not None else output_root / dataset / experiment / version / series
+    base = base.expanduser().resolve()
+    phase_defs = config.pop("phases", None)
+    multiple = phase_defs is not None
+    if phase_defs is None:
+        phase_defs = {config.pop("phase", "train"): {}}
+    if not isinstance(phase_defs, dict) or not 1 <= len(phase_defs) <= 2:
+        raise ValueError("phases must contain one or two named phase mappings")
+    config.update(experiment_name=experiment, version=version)
+    phases = {}
+    data_identity = {key: value for key, value in data.items() if key not in {"wsz", "stride"}}
+    for index, (phase, override) in enumerate(phase_defs.items()):
+        validate_experiment_name(phase, "phase")
+        resolved = _phase_config(config, override, phase, index, base / phase if multiple else base)
+        identity = {key: value for key, value in resolved["data"].items() if key not in {"wsz", "stride"}}
+        if identity != data_identity:
+            raise ValueError("phases may override window length and stride only in shared data settings")
+        phases[phase] = resolved
+    return {"dir": str(base), "phases": phases,
+            "minimum_window": max(phase["data"]["wsz"] for phase in phases.values())}

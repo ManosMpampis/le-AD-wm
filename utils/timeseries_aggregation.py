@@ -1,139 +1,131 @@
-"""Map model scores onto timestep or window axes without computing metrics.
+"""Place model score rows on the raw-time axis or reduce them per input window."""
 
-All intervals are half-open. ``time_offset`` and ``check_mask`` use original
-input timesteps relative to each input window's start. Unlike the legacy
-scorer's placement mask, this check_mask actually drops output positions.
-"""
+from contextlib import contextmanager
+from numbers import Integral
 
 import numpy as np
 import torch
 
 
-def _aggregate_none(scores: np.ndarray):
-    return scores
+@contextmanager
+def evaluation_mode(model):
+    """Temporarily put every submodule in eval mode without discarding mixed modes."""
+    modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        with torch.no_grad():
+            yield
+    finally:
+        for module, training in modes:
+            module.training = training
 
-def _aggregate_mean(scores: np.array):
-    return np.broadcast_to(scores.mean(axis=1, keepdims=True), scores.shape)
 
-def _aggregate_sum(scores: np.array):
-    return np.broadcast_to(scores.sum(axis=1, keepdims=True), scores.shape)
-
-AGGREGATE_STRATEGIES = {
-    None: _aggregate_none,
-    "mean": _aggregate_mean,
-    "sum": _aggregate_sum,
-}
-    
 class TimeseriesAggregator:
-    """Project raw score rows through a half-open check window and mask.
+    """Accumulate complete windows using one placement rule in either pass.
 
-    Reduction yields a single score. Outputs are placed at input timesteps
-    or, when per_window is set, at the corresponding dataset window index.
+    A model score is a dict with a real-valued tensor `fused` of shape
+    (batch, raw timesteps). A cropped row specifies its window-relative
+    `offset`. The optional plan crop intersects this native span before
+    signed latency is applied and the resulting span is clipped to the series.
     """
 
-    def __init__(
-            self,
-            input_length: int,
-            check_window: tuple,
-            mask: tuple | None,
-            aggregate_scores_strategy: str | None = None,
-            weighted_output: bool = False,
-            device: str | torch.device | None = "cpu",
-            per_window: bool = False
-            ):
-        if not isinstance(check_window, (tuple, list)) or len(check_window) != 2:
-            raise ValueError("check_window must be [start, end]")
-        if aggregate_scores_strategy not in AGGREGATE_STRATEGIES:
-            raise ValueError("aggregate_scores_strategy must be None, 'mean', or 'sum'")
-        if aggregate_scores_strategy is not None:
-            check_window = (0, 1)
-        self.aggregate_scores_strategy = AGGREGATE_STRATEGIES[aggregate_scores_strategy]
-        self.weighted_output = weighted_output
-        self.device = torch.device(device) if device is not None else None
+    def __init__(self, input_window, *, axis="timestep", crop=None, latency_offset=0,
+                 reduction=None, require_non_overlap=False, device="cpu"):
+        if isinstance(input_window, bool) or not isinstance(input_window, Integral) or input_window < 1:
+            raise ValueError("input_window must be a positive integer")
+        if axis not in ("timestep", "window"):
+            raise ValueError("axis must be timestep or window")
+        if reduction not in (None, "mean", "sum") or (axis == "timestep" and reduction is not None):
+            raise ValueError("window reduction must be mean or sum; timestep scores retain raw values")
+        if isinstance(latency_offset, bool) or not isinstance(latency_offset, Integral):
+            raise ValueError("latency_offset must be a signed integer")
+        if crop is not None and (
+            not isinstance(crop, (list, tuple)) or len(crop) != 2
+            or any(isinstance(bound, bool) or not isinstance(bound, Integral) for bound in crop)
+            or not 0 <= crop[0] < crop[1] <= input_window
+        ):
+            raise ValueError("crop must be a nonempty [start, end) interval within the input window")
+        self.input_window = input_window
+        self.axis = axis
+        self.crop = (0, input_window) if crop is None else tuple(crop)
+        self.latency_offset = latency_offset
+        self.reduction = reduction or "mean"
+        self.require_non_overlap = require_non_overlap
+        self.device = torch.device(device)
+        self.reset(0, 0)
 
-        self.input_length = input_length
-        self.check_window = check_window
-        start, end = check_window
-        self.width = end - start
-        if per_window and self.width != 1:
-            raise ValueError("per_window True needs an aggregate_score_strategy or final output width equal to 1")
-        self.per_window = per_window
-        if not 0 <= start < end:
-            raise ValueError("check_window must be a nonempty interval with nonnegative offsets")
-        if aggregate_scores_strategy is None and end > self.input_length:
-            raise ValueError("Without aggregation, check_window must be within input_length")
-        
-        self.mask = np.ones(self.width, dtype=np.int8)
-        if mask is not None:
-            if len(mask) == 2:
-                left, right = mask
-                if not 0 <= left <= right <= self.width:
-                    raise ValueError("mask bounds must be within check_window")
-                self.mask.fill(0)
-                self.mask[left:right] = 1
-            elif np.shape(mask) == (self.width,) and np.isin(mask, [0, 1]).all():
-                self.mask = np.array(mask, dtype=np.int8)
+    def reset(self, series_length, window_count):
+        self.series_length = series_length
+        output_count = series_length if self.axis == "timestep" else window_count
+        self.record = np.zeros(output_count, dtype=np.float64)
+        self.counts = np.zeros(output_count, dtype=np.int32)
+        self.indices = np.arange(output_count)
+        self.input_intervals = np.zeros((window_count, 2), dtype=np.int64)
+        self.scored_intervals = np.zeros((window_count, 2), dtype=np.int64)
+        self.intervals = (self.scored_intervals if self.axis == "window" else
+                          np.column_stack((self.indices, self.indices + 1)))
+        self._last_scored_end = 0
+
+    def _score_rows(self, output):
+        fused = output["fused"]
+        offset = output.get("offset", 0)
+        left = max(offset, self.crop[0])
+        right = min(offset + fused.shape[1], self.crop[1])
+        values = fused[:, left - offset:max(left, right) - offset]
+        if torch.is_tensor(values):
+            values = values.detach().cpu()
+            if values.dtype == torch.bfloat16:
+                values = values.float()
+            values = values.numpy()
+        return values, left + self.latency_offset
+
+    def update_record(self, output, starts, indices):
+        """Consume a batch in chronological order, yielding each affected output slice."""
+        scores, offset = self._score_rows(output)
+        for row, start, index in zip(scores, starts, indices, strict=True):
+            start, index = int(start), int(index)
+            self.input_intervals[index] = (start, start + self.input_window)
+            position = start + offset
+            a = min(self.series_length, max(0, position))
+            b = min(self.series_length, max(0, position + len(row)))
+            self.scored_intervals[index] = (a, b)
+            if a == b:
+                yield index, slice(0, 0)
+                continue
+            if self.require_non_overlap and a < self._last_scored_end:
+                raise ValueError("scored intervals overlap in a non-overlap plan")
+            self._last_scored_end = b
+            values = row[a - position:b - position]
+            if self.axis == "window":
+                placed = slice(index, index + 1)
+                values = (values.sum(dtype=np.float64) if self.reduction == "sum"
+                          else values.mean(dtype=np.float64))
             else:
-                raise ValueError("mask must be an interval or a binary mask matching check_window")
-        self.weights = self.mask if self.weighted_output else (self.mask>0).astype(int)
+                placed = slice(a, b)
+            self.record[placed] += values
+            self.counts[placed] += 1
+            yield index, placed
 
-        self.reset()
+    def update(self, model, batch):
+        """Score complete input windows and yield their chronological arrivals."""
+        x = batch["ts_org"].to(self.device, dtype=torch.float32).transpose(1, 2).contiguous()
+        meta = batch["meta"]
+        return self.update_record(model.score(x), meta["start_idx"], meta["index"])
 
-    def reset(self):
-        self.record = np.empty(0, dtype=float)
-        self.counts = np.empty(0, dtype=np.int32)
-
-    def _extract_device(self, model):
-        if self.device is None:
-            parameters = getattr(model, "parameters", lambda: iter(()))
-            self.device = next(iter(parameters()), torch.empty(0)).device
-
-    def _update_batch(self, model, batch):
-        ts = batch["ts_org"].to(self.device).transpose(1, 2).contiguous()
-        # index_key = "index" if self.per_window else "start_idx" because we check with counts >0 in per_window in evaluation
-        self.update_record(model.score(ts), batch["meta"]["start_idx"])
-
-    @torch.no_grad()
-    def evaluate(self, model, batch):
-        self._extract_device(model)
-        self._update_batch(model, batch)
-        return self.results()
-
-    __call__ = evaluate
-
-    @torch.no_grad()
     def evaluate_ts(self, model, dataloader):
-        self.reset()
-        self._extract_device(model)
-        for batch in dataloader:
-            self._update_batch(model, batch)
-        return self.results()
+        """Score a dataset in batches and return the final accumulated state."""
+        dataset = dataloader.dataset
+        self.reset(len(dataset.data), len(dataset))
+        with evaluation_mode(model):
+            for batch in dataloader:
+                for _ in self.update(model, batch):
+                    pass
+        return self.result()
 
-    def update_record(self, scores, starts):
-        """Add score rows at their mapped input depending on starts, output check_window, and mask."""
-
-        start, end = self.check_window
-        scores = scores.detach().cpu().numpy() if torch.is_tensor(scores) else scores.un
-        scores = self.aggregate_scores_strategy(scores)[:, start:end] * self.mask
-        starts = starts.detach().cpu().numpy() if torch.is_tensor(starts) else starts
-
-        required = int(starts.max()) + self.width
-        self._extend_record(required=required)
-        for score, window_start in zip(scores, starts):
-            window = slice(window_start + start, window_start + end)
-            self.record[window] += score
-            self.counts[window] += self.weights
-
-    def _extend_record(self, required):
-        extra = required - self.record.size
-        if extra > 0:
-            self.record = np.pad(self.record, (0, extra))
-            self.counts = np.pad(self.counts, (0, extra))
-
-    def results(self):
-        means = np.full(self.record.shape, 0, dtype=float)
-        np.divide(self.record, self.counts, out=means, where=self.counts > 0)
-        return means
-
-    def __len__(self):
-        return len(self.counts)
+    def result(self):
+        """Snapshot scores, original half-open intervals and coverage."""
+        scores = np.divide(self.record, self.counts, out=np.zeros_like(self.record), where=self.counts > 0)
+        return {"axis": self.axis, "scores": scores, "indices": self.indices.copy(),
+                "intervals": self.intervals.copy(), "cover_counts": self.counts.copy(),
+                "input_intervals": self.input_intervals.copy(),
+                "scored_intervals": self.scored_intervals.copy()}

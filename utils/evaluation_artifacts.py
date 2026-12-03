@@ -1,101 +1,88 @@
-"""Stream full scores to CSV and render bounded interactive score reports."""
+"""Save scores, metrics and decision replays from a completed evaluation."""
 
 import base64
 import csv
+import json
 from pathlib import Path
 
 import numpy as np
 
-from utils.evaluation_logging import MODES, evaluation_row
 from utils.decision_trace import save_decision_trace_html
 
 
-def write_score_html(path, scores, labels, threshold, title, timestep_indices=None,
-                     series_labels=None, window_starts=None, window_ends=None,
-                     input_starts=None, input_ends=None):
-    """Keep every score once; render a pixel-bounded view and real checking windows."""
+def _json_metric(value):
+    if isinstance(value, dict):
+        return {key: _json_metric(item) for key, item in value.items()}
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return None if np.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    return value
 
-    scores, labels = np.asarray(scores), np.asarray(labels)
-    timeline_labels = np.asarray(labels if series_labels is None else series_labels)
-    indices = np.arange(len(scores), dtype=np.float32) if timestep_indices is None else np.asarray(timestep_indices, dtype=np.float32)
-    if not len(scores) or len(scores) != len(indices) or not np.isfinite(scores).all():
-        raise ValueError("HTML scores require one finite score per timestep index")
-    if np.any(np.diff(indices) <= 0) or indices[0] < 0 or indices[-1] >= len(timeline_labels):
-        raise ValueError("HTML timestep indices must increase within the original series")
-    window_starts = [0] if window_starts is None else window_starts
-    window_ends = [len(timeline_labels)] if window_ends is None else window_ends
-    input_starts = window_starts if input_starts is None else input_starts
-    input_ends = window_ends if input_ends is None else input_ends
-    lengths = {len(values) for values in (window_starts, window_ends, input_starts, input_ends)}
-    if len(lengths) != 1 or not len(window_starts):
-        raise ValueError("HTML checking/input window arrays must have equal nonzero lengths")
-    def packed(values, dtype):
-        return base64.b64encode(np.asarray(values, dtype=dtype).tobytes()).decode("ascii")
-    active = (timeline_labels != 0).astype(np.int8)
-    edges = np.diff(np.pad(active, (1, 1)))
-    intervals = list(zip(np.flatnonzero(edges == 1).tolist(),
-                         np.flatnonzero(edges == -1).tolist()))
-    simplified = len(intervals) > 2048
-    if simplified:
-        # Bound SVG bands too; preserve every anomaly, marking merged spans.
-        intervals = [(intervals[int(chunk[0])][0], intervals[int(chunk[-1])][1])
-                     for chunk in np.array_split(np.arange(len(intervals)), 2048)]
-    trace = {
-        "final_view": True, "title": title, "score_label": "Anomaly score",
-        "threshold": float(threshold), "series_length": len(timeline_labels),
-        "score_count": len(scores), "simplified_truth": simplified,
-        "ground_truth_intervals": intervals,
-        # Typed arrays avoid duplicating every value in per-window histories.
-        "final_indices_base64": packed(indices, "<f8"),
-        "final_scores_base64": packed(scores, "<f8"),
-        "final_labels_base64": packed(active, "u1"),
-        "checking_windows": [[int(a), int(b), int(c), int(d)] for a, b, c, d in
-                             zip(input_starts, input_ends, window_starts, window_ends)],
-        "updates": [{"indices": [], "scores": []}],
+
+def _write_report(path, name, axis, values, predictions, metrics, label_rule):
+    def packed(array, dtype):
+        return base64.b64encode(np.asarray(array, dtype=dtype).tobytes()).decode("ascii")
+
+    payload = {
+        "name": name, "axis": axis, "prediction_operator": ">=", "label_rule": label_rule,
+        "metrics": _json_metric(metrics),
+        "arrays": {
+            "indices": packed(values["indices"], "<f8"),
+            "scores": packed(values["scores"], "<f8"),
+            "labels": packed(values["labels"], "u1"),
+            "intervals": packed(values["intervals"], "<f8"),
+            "counts": packed(values["cover_counts"], "<u4"),
+            **{source: packed(prediction, "u1") for source, prediction in predictions.items()},
+        },
     }
-    save_decision_trace_html(trace, path)
+    encoded = base64.b64encode(json.dumps(payload, allow_nan=False).encode("utf-8")).decode("ascii")
+    template = Path(__file__).with_name("evaluation_report.html").read_text(encoding="utf-8")
+    path.write_text(template.replace("__EVALUATION_DATA__", encoded), encoding="utf-8")
 
-def write_final_artifacts(directory, evaluation, test, labels, non_overlap):
-    directory = Path(directory)
-    labels = np.asarray(labels)
-    covered = test["cover_counts"] > 0
-    positions = np.flatnonzero(covered)
 
-    def window_arrays(scored):
-        targets = np.asarray([np.any(labels[start:end])
-                              for start, end in zip(scored["starts"], scored["ends"])], dtype=int)
-        return (scored["window_scores"], targets, scored["starts"], scored["ends"],
-                {"input_start": scored["input_starts"], "input_end": scored["input_ends"]})
-
-    arrays = {
-        "window": window_arrays(test),
-        "timeseries": (test["timeseries_scores"][covered], labels[covered],
-                       positions, positions + 1, {"cover_count": test["cover_counts"][covered]}),
-        "non_overlap_window": window_arrays(non_overlap),
-    }
-    artifacts = {}
-    for protocol, section in MODES.items():
-        metrics = evaluation[protocol]
-        row = evaluation_row(metrics)
-        with (directory / f"{section}_metrics.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(row))
-            writer.writeheader()
-            writer.writerow(row)
-        scores, targets, starts, ends, extras = arrays[protocol]
-        threshold = metrics["calibrated"]["threshold"]
-        with (directory / f"{section}_scores.csv").open("w", newline="") as stream:
+def write_plan_artifacts(directory, name, result, metrics, options, *, trace=None, label_rule="any"):
+    """Write covered scores and original coordinates, plus optional replay data."""
+    keep = result["cover_counts"] > 0
+    values = {key: result[key][keep] for key in ("indices", "intervals", "scores", "labels", "cover_counts")}
+    predictions = {source: (values["scores"] >= row["threshold"]).astype(np.uint8)
+                   for source, row in metrics.items()}
+    axis = result["axis"]
+    files = {}
+    csv_enabled, html_enabled = options.get("csv", True), options.get("html", True)
+    if csv_enabled or html_enabled:
+        directory.mkdir(parents=True, exist_ok=True)
+    if csv_enabled:
+        path = directory / "scores.csv"
+        with path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["start", "end", "score", "label", *extras,
-                             "calibrated_prediction", "oracle_prediction"])
-            for index, (start, end, score, target) in enumerate(zip(starts, ends, scores, targets)):
-                writer.writerow([int(start), int(end), float(score), int(target),
-                                 *(int(values[index]) for values in extras.values()),
-                                 int(score > threshold), int(score > metrics["oracle"]["threshold"])])
-        path = directory / f"{section}.html"
-        source = non_overlap if protocol == "non_overlap_window" else test
-        write_score_html(path, scores, targets, threshold, section,
-                         timestep_indices=starts, series_labels=labels,
-                         window_starts=source["starts"], window_ends=source["ends"],
-                         input_starts=source["input_starts"], input_ends=source["input_ends"])
-        artifacts[protocol] = str(path)
-    return artifacts
+            header = ["axis", "index", "start", "end", "score", "label", "cover_count",
+                      "calibrated_prediction", "oracle_prediction"]
+            if axis == "window":
+                header += ["input_start", "input_end"]
+            writer.writerow(header)
+            for i, (start, end) in enumerate(values["intervals"]):
+                index = int(values["indices"][i])
+                row = [axis, index, int(start), int(end), float(values["scores"][i]),
+                       int(values["labels"][i]), int(values["cover_counts"][i]),
+                       int(predictions["calibrated"][i]), int(predictions["oracle"][i])]
+                if axis == "window":
+                    row.extend(map(int, result["input_intervals"][index]))
+                writer.writerow(row)
+        files["scores_csv"] = str(path)
+        path = directory / "metrics.csv"
+        fields = list(dict.fromkeys(key for row in metrics.values() for key in row))
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=["threshold_source", *fields])
+            writer.writeheader()
+            writer.writerows({"threshold_source": source, **row} for source, row in metrics.items())
+        files["metrics_csv"] = str(path)
+    if html_enabled:
+        path = directory / "report.html"
+        _write_report(path, name, axis, values, predictions, metrics, label_rule)
+        files["html"] = str(path)
+        if trace is not None:
+            path = directory / "decision_trace.html"
+            save_decision_trace_html(trace, path)
+            files["live_html"] = str(path)
+    return files

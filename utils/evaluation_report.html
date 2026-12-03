@@ -70,7 +70,7 @@
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     return new Type(bytes.buffer);
   };
-  const indices = decode('indices', Float64Array), scores = decode('scores', Float32Array);
+  const indices = decode('indices', Float64Array), scores = decode('scores', Float64Array);
   const labels = decode('labels', Uint8Array), intervals = decode('intervals', Float64Array);
   const counts = decode('counts', Uint32Array);
   const predictions = {calibrated: decode('calibrated', Uint8Array), oracle: decode('oracle', Uint8Array)};
@@ -91,7 +91,7 @@
   $('title').textContent = data.name + ' — evaluation';
   document.title = data.name + ' — evaluation';
   $('summary').textContent = `${scores.length.toLocaleString()} covered ${data.axis === 'window' ? 'window outputs' : 'timesteps'}. `
-    + (data.axis === 'window' ? 'Labels indicate any anomaly in each scored interval. Original timestep intervals are available on hover and in the CSV.'
+    + (data.axis === 'window' ? `Labels use the ${data.label_rule} rule on scored intervals. Original timestep intervals are available on hover and in the CSV.`
       : 'Scores and labels retain their original timestep indices.');
   const keys = [...new Set(Object.values(data.metrics).flatMap(row => Object.keys(row)))];
   for (const key of keys) {

@@ -63,8 +63,9 @@ class OriginalDataset(Dataset):
 
         return out
 
-    def _set_training_series(self, val_fraction):
+    def _set_training_series(self, val_fraction, *, normalization=None):
         cut, val_start = training_split_bounds(len(self.data), self.wsz, float(val_fraction))
+        self.validation_start = val_start
         if self.stride <= 0:
             raise ValueError("stride must be positive")
         self.data = self.scaler.inverse_transform(self.data)
@@ -75,14 +76,18 @@ class OriginalDataset(Dataset):
         self.data = self.data[:cut]
         self.targets = self.targets[:cut]
         
-        self.scaler.fit(self.data)
+        if normalization is None:
+            self.scaler.fit(self.data)
+        else:
+            self.scaler.mean_ = np.asarray(normalization["mean"])
+            self.scaler.scale_ = np.asarray(normalization["scale"])
         self.data = self.scaler.transform(self.data)
         self.val_data = self.scaler.transform(self.val_data)
         
     @classmethod
-    def validation_split(cls, train_dataset, val_fraction):
+    def validation_split(cls, train_dataset, val_fraction, **kwargs):
         """Validation tail, or the full training series when a split is too short."""
-        train_dataset._set_training_series(val_fraction=val_fraction)
+        train_dataset._set_training_series(val_fraction=val_fraction, **kwargs)
         return cls._series_split(train_dataset, train_dataset.val_data, train_dataset.val_targets)
 
     @classmethod

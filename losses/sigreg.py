@@ -37,29 +37,27 @@ class SIGReg(nn.Module):
         self.register_buffer("phi", phi, persistent=False)
         self.register_buffer("weights", weights * phi, persistent=False)
 
-    def _directions(self, dim: int, device: torch.device) -> torch.Tensor:
+    def _directions(self, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         generator = None
         if self.seed is not None:
             if device not in self._generators:
                 self._generators[device] = torch.Generator(device=device).manual_seed(self.seed)
             generator = self._generators[device]
-        directions = torch.randn(dim, self.num_slices, device=device,
-                                 generator=generator)
+        directions = torch.randn(dim, self.num_slices, device=device, dtype=dtype, generator=generator)
         return directions / directions.norm(dim=0, keepdim=True)
 
     def statistic(self, tokens: torch.Tensor) -> torch.Tensor:
         """Mean Epps--Pulley statistic over sketches and leading dimensions."""
         if tokens.ndim < 2 or tokens.size(-2) < 1:
             raise ValueError("tokens must have shape (..., N, D) with N > 0")
-        # Keep the characteristic-function calculation in fp32 under AMP.
+        # Keep the projection in the input dtype, even under autocast.
         with torch.autocast(device_type=tokens.device.type, enabled=False):
-            x = tokens
-            directions = self._directions(x.size(-1), x.device)
-            angles = (x @ directions).unsqueeze(-1) * self.freqs.to(x.device)
+            directions = self._directions(tokens.size(-1), tokens.device, tokens.dtype)
+            angles = (tokens @ directions).unsqueeze(-1) * self.freqs.to(tokens.device)
             cosine = angles.cos().mean(dim=-3)
             sine = angles.sin().mean(dim=-3)
-            error = (cosine - self.phi.to(x.device)).square() + sine.square()
-            per_slice = (error @ self.weights.to(x.device)) * x.size(-2)
+            error = (cosine - self.phi.to(tokens.device)).square() + sine.square()
+            per_slice = (error @ self.weights.to(error)) * tokens.size(-2)
             return per_slice.mean()
 
     def forward(self, latents: dict[str, torch.Tensor]) -> torch.Tensor:

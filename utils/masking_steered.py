@@ -153,8 +153,10 @@ class TorchSubAnomalyMaskCollator:
 
     def __call__(self, ts: torch.Tensor) -> dict:
         """Sample masks and inject anomalies into a (batch, channels, time) tensor."""
-        if ts.ndim != 3:
-            raise ValueError(f"expected batched windows, got {ts.shape}")
+        if not torch.is_tensor(ts) or not ts.is_floating_point():
+            raise TypeError("expected a floating-point tensor")
+        if ts.ndim != 3 or any(size < 1 for size in ts.shape[1:]):
+            raise ValueError("expected nonempty windows shaped (batch, channels, time)")
         batch_size, n_channels, window = ts.shape
         mask = torch.zeros((batch_size, window), dtype=torch.bool, device=ts.device)
         inj = ts.clone()

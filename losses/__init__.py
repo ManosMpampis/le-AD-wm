@@ -1,7 +1,7 @@
-"""Losses used by LeWM pretraining and reconstruction."""
-from losses.reconstruction import ReconL1Loss
-from losses.sigreg import SIGReg
-from losses.lewm import LeWMLoss
-#from losses.lewm_rec_ca import RecCALoss
+"""Training objectives for the registered LeWM experiments."""
 
-__all__ = ["ReconL1Loss", "SIGReg", "LeWMLoss"] #"RecCALoss" #TODO: fix RecCALoss
+from losses.lewm import LeWMLoss
+from losses.reconstruction import ReconL1Loss, ReconstructionLoss, reconstruction_error
+from losses.sigreg import SIGReg
+
+__all__ = ["LeWMLoss", "ReconL1Loss", "ReconstructionLoss", "SIGReg", "reconstruction_error"]
