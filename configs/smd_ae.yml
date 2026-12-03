@@ -1,0 +1,134 @@
+# Run from the repository root with ./venv/bin/python lewm.py --config configs/smd_ae.yml.
+experiment_name: smd_ae
+version: original
+output_root: results
+device: cuda:0
+threads: 4
+seed: 4
+validation_seed: 4
+
+epochs: 500
+batch_size: 128
+num_workers: 0
+save_every: 1
+eval_every: 10  # Run anomaly scoring after training.
+tensorboard: true
+pretrained_from: null  # Supplies an external checkpoint when set.
+
+amp:
+  enabled: false
+  dtype: torch.bfloat16
+
+data:
+  name: smd
+  root: ../datasets/SMD
+  fname: machine-1-1.txt
+  wsz: 256
+  stride: 128
+  val_fraction: 0.1
+
+framework:
+  name: ae
+  backbone:
+    name: identity
+    in_ch: 38
+    Pretrain: false
+    Freeze: false
+    pretrained_from: null
+  encoder:
+    name: resnet
+    in_ch: 38
+    out_ch: [32, 64]
+    kernels: [7, 5, 3]
+    residual_kernel: 5
+    strides: [1, 1]
+    norm: batch
+    act: gelu
+    dropout: 0.1
+    Pretrain: false
+    Freeze: false
+    pretrained_from: null
+  score_mode: l1
+  recon_kwargs:
+    norm: batch
+    dropout: 0.0
+    dilations: [1, 1]
+    out_channels: null  # Match the raw input channels.
+    upsample: true
+
+optimizer:
+  name: adamw
+  optimizer_kwargs:
+    lr: 0.002
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    weight_decay: 0.01
+    amsgrad: false
+    maximize: false
+    foreach: null  # Let PyTorch select the implementation for the device.
+    capturable: false
+    differentiable: false
+    fused: null
+
+scheduler:
+  name: constant
+  lr_warmup_epochs: 0
+
+criterion:
+  name: reconstruction
+  loss: mse
+  tau: 1.0
+  beta: 0.0
+
+evaluator:
+  batch_size: 128
+  calibration_quantile: 0.99
+  metrics: [f1_score, Event F1]
+  artifacts:
+    enabled: false  # Scorer writes final reports to the run directory.
+    output_dir: null
+    csv: true
+    html: true
+  plans:
+    timeseries:
+      enabled: true
+      axis: timestep
+      input_window: 256
+      stride: 32
+      crop: [0, 256]
+      latency_offset: 0
+      include_last_window: true
+      require_non_overlap: false
+      reduction: null
+      metric_window_size: 100
+      label:
+        rule: any
+        threshold: null
+    non_overlap_window:
+      enabled: true
+      axis: timestep
+      input_window: 256
+      stride: 256
+      crop: [0, 256]
+      latency_offset: 0
+      include_last_window: false
+      require_non_overlap: true
+      reduction: null
+      metric_window_size: 100
+      label:
+        rule: any
+        threshold: null
+    window:
+      enabled: true
+      axis: window
+      input_window: 256
+      stride: 32
+      crop: [0, 256]
+      latency_offset: 0
+      include_last_window: true
+      require_non_overlap: false
+      reduction: mean
+      metric_window_size: 100
+      label:
+        rule: any
+        threshold: null
