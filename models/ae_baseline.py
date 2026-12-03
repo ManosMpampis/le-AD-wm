@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from models.recon_head import build_mirrored_head
+from models.scoring import evaluation_mode
 from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
@@ -59,12 +60,7 @@ class ReconstructionBaseline(nn.Module):
     def fit(self, x):
         return self(x)
 
-    @torch.no_grad()
     def score(self, x):
         """Evaluate full-window residuals, using the posterior mean for VAE."""
-        was_training = self.training
-        self.eval()
-        try:
+        with evaluation_mode(self):
             return residual_scores(self(x, sample=False)["recon"], x, self.score_mode)
-        finally:
-            self.train(was_training)

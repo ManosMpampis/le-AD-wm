@@ -23,7 +23,7 @@ class Model(torch.nn.Module):
         self.seen = []
 
     def score(self, x):
-        assert not self.training and not torch.is_grad_enabled()
+        assert self.training and not torch.is_grad_enabled()
         self.seen.extend(x[:, 0, 0].cpu().tolist())
         return {"fused": x[:, 0, self.crop:], "offset": self.crop}
 

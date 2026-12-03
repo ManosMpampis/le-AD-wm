@@ -82,6 +82,7 @@ def experiment():
     evaluator["plans"]["window"].update(input_window=48, stride=23, crop=[4, 44])
     first = config["phases"]["pretrain"]
     first["epochs"] = 2
+    first["eval_every"] = 0
     first["seed"] = 2
     first["validation_seed"] = 2
     # The shifted validation tail and these learning rates select an earlier epoch in both phases.

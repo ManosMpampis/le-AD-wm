@@ -56,7 +56,8 @@ def score_checkpoint(path, *, device=None, output_dir=None, data_root=None):
     directory = Path(output_dir).expanduser().resolve() if output_dir else path.parent / "score"
     logger = Logger(config["version"], verbose=3, file_path=directory, use_tensorboard=False, file_name="score")
     try:
-        evaluator = Evaluator(metadata["evaluator"], device=device, logger=logger)
+        options = {"amp": metadata["framework"].get("amp"), **metadata["evaluator"]}
+        evaluator = Evaluator(options, device=device, logger=logger)
         return _evaluate(model, evaluator, test, final["calibration"], directory, final["epoch"], logger,
                          report_dir=directory)
     finally:

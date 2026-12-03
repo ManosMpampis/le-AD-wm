@@ -5,7 +5,8 @@ import torch.nn as nn
 
 from models.blocks import CrossAttention, StackedConvBlock
 from models.recon_head import build_mirrored_head
-from utils.reconstruction_scores import normalize_score_mode, residual_scores, score_autocast
+from models.scoring import evaluation_mode
+from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
 class ForecastingEngine:
@@ -48,7 +49,7 @@ class CrossAttentionLeWM(nn.Module):
 
     def __init__(self, encoder, freeze_encoder=False, target="features",
                  context_crop=None, target_crop=None, qkv=None,
-                 cross_attention=None, head=None, score_mode="l1", amp=None,
+                 cross_attention=None, head=None, score_mode="l1",
                  backbone=None, freeze_backbone=False):
         super().__init__()
         self.backbone = backbone if backbone is not None else nn.Identity()
@@ -63,7 +64,6 @@ class CrossAttentionLeWM(nn.Module):
         self.target = target
         self.engine = ForecastingEngine(self.total_stride, context_crop, target_crop)
         self.score_mode = normalize_score_mode(score_mode)
-        self.amp = dict(amp or {})
         self.anti_collapse = "sigreg"
 
         dim = encoder.output_dims
@@ -125,18 +125,12 @@ class CrossAttentionLeWM(nn.Module):
     def fit(self, x):
         return self(x)
 
-    @torch.no_grad()
     def score(self, x):
         """Score the target crop only, placing one token score per raw stride cell."""
-        was_training = self.training
-        self.eval()
-        try:
-            with score_autocast(x, self.amp):
-                outputs = self(x)
+        with evaluation_mode(self):
+            outputs = self(x)
             return residual_scores(
                 outputs["predicted"], outputs["targets"]["reconstruction"], self.score_mode,
                 stride=1 if self.target == "input" else self.total_stride,
                 offset=outputs["offset"],
             )
-        finally:
-            self.train(was_training)

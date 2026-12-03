@@ -14,6 +14,7 @@ Training is always on full normal windows (Q10b).
 import torch
 from torch import nn
 from models.recon_head import build_mirrored_head
+from models.scoring import evaluation_mode
 from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
@@ -76,14 +77,11 @@ class ReconModel(nn.Module):
     def fit(self, x):
         return self(x)
 
-    @torch.no_grad()
     def score(self, x, aux_crop=None):
         """Score either the full input or only segments proposed by the auxiliary head."""
         if aux_crop is None:
             aux_crop = self.score_aux_crop
-        was_training = self.training
-        self.eval()
-        try:
+        with evaluation_mode(self):
             z = self.encoder(self.backbone(x))
             if not aux_crop:
                 return residual_scores(self.head(z), x, self.score_mode)
@@ -106,8 +104,6 @@ class ReconModel(nn.Module):
             return {"fused": fused,
                     "signals": {f"channel/{i}": errors[:, i] for i in range(errors.size(1))},
                     "offset": 0}
-        finally:
-            self.train(was_training)
 
     def score_with_flag(self, x):
         return self.score(x)

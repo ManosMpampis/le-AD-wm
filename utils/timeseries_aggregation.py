@@ -1,23 +1,9 @@
 """Place model score rows on the raw-time axis or reduce them per input window."""
 
-from contextlib import contextmanager
 from numbers import Integral
 
 import numpy as np
 import torch
-
-
-@contextmanager
-def evaluation_mode(model):
-    """Temporarily put every submodule in eval mode without discarding mixed modes."""
-    modes = [(module, module.training) for module in model.modules()]
-    try:
-        model.eval()
-        with torch.no_grad():
-            yield
-    finally:
-        for module, training in modes:
-            module.training = training
 
 
 class TimeseriesAggregator:
@@ -30,7 +16,7 @@ class TimeseriesAggregator:
     """
 
     def __init__(self, input_window, *, axis="timestep", crop=None, latency_offset=0,
-                 reduction=None, require_non_overlap=False, device="cpu"):
+                 reduction=None, require_non_overlap=False, device="cpu", amp=None):
         if isinstance(input_window, bool) or not isinstance(input_window, Integral) or input_window < 1:
             raise ValueError("input_window must be a positive integer")
         if axis not in ("timestep", "window"):
@@ -52,6 +38,10 @@ class TimeseriesAggregator:
         self.reduction = reduction or "mean"
         self.require_non_overlap = require_non_overlap
         self.device = torch.device(device)
+        amp = amp or {}
+        self.amp_enabled = amp.get("enabled", False)
+        dtype = amp.get("dtype", "torch.bfloat16")
+        self.amp_dtype = getattr(torch, dtype.removeprefix("torch.")) if isinstance(dtype, str) else dtype
         self.reset(0, 0)
 
     def reset(self, series_length, window_count):
@@ -106,20 +96,22 @@ class TimeseriesAggregator:
             self.counts[placed] += 1
             yield index, placed
 
+    @torch.no_grad()
     def update(self, model, batch):
         """Score complete input windows and yield their chronological arrivals."""
         x = batch["ts_org"].to(self.device, dtype=torch.float32).transpose(1, 2).contiguous()
         meta = batch["meta"]
-        return self.update_record(model.score(x), meta["start_idx"], meta["index"])
+        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+            output = model.score(x)
+        return self.update_record(output, meta["start_idx"], meta["index"])
 
     def evaluate_ts(self, model, dataloader):
         """Score a dataset in batches and return the final accumulated state."""
         dataset = dataloader.dataset
         self.reset(len(dataset.data), len(dataset))
-        with evaluation_mode(model):
-            for batch in dataloader:
-                for _ in self.update(model, batch):
-                    pass
+        for batch in dataloader:
+            for _ in self.update(model, batch):
+                pass
         return self.result()
 
     def result(self):

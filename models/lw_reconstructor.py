@@ -8,8 +8,9 @@ import torch.nn.functional as F
 
 from models.blocks import (Conv1dSamePadding, Conv2dSamePadding, ConvBlock1d,
                            ConvBlock2d, StackedConvBlock)
+from models.scoring import evaluation_mode
 from utils.masking_steered import TorchSubAnomalyMaskCollator
-from utils.reconstruction_scores import normalize_score_mode, residual_scores, score_autocast
+from utils.reconstruction_scores import normalize_score_mode, residual_scores
 
 
 # Action
@@ -191,16 +192,15 @@ class FreqPredictor(nn.Module):
         h = self.stem_conv(z_tok)
 
         n_fft, hop, win = self._resolve_stft(w)
-        with torch.autocast(device_type=h.device.type, enabled=False):
-            window = torch.hann_window(win, device=h.device, dtype=torch.float32)
-            spec = torch.stft(
-                h.float().reshape(b * self.stem_channels, w),
-                n_fft=n_fft, hop_length=hop, win_length=win, window=window,
-                center=True, pad_mode="reflect" if w > 1 else "constant", return_complex=True,
-            )
-            n_freq, t_prime = spec.shape[-2:]
-            spec = spec.reshape(b, self.stem_channels, n_freq, t_prime).transpose(-1, -2)
-            tf = torch.cat((spec.real, spec.imag), dim=1)
+        window = torch.hann_window(win, device=h.device, dtype=torch.float32)
+        spec = torch.stft(
+            h.float().reshape(b * self.stem_channels, w),
+            n_fft=n_fft, hop_length=hop, win_length=win, window=window,
+            center=True, pad_mode="reflect" if w > 1 else "constant", return_complex=True,
+        )
+        n_freq, t_prime = spec.shape[-2:]
+        spec = spec.reshape(b, self.stem_channels, n_freq, t_prime).transpose(-1, -2)
+        tf = torch.cat((spec.real, spec.imag), dim=1)
 
         # Down path (full -> /2 -> /4 -> /4), FiLM-steered per scale.
         g = self.in_proj(tf)
@@ -218,14 +218,12 @@ class FreqPredictor(nn.Module):
             [F.interpolate(n1, size=p0.shape[2:], mode="nearest"), p0], dim=1))
         out = self.out_proj(n0)
 
-        with torch.autocast(device_type=h.device.type, enabled=False):
-            real, imag = out.float().chunk(2, dim=1)
-            spectrum = torch.complex(real, imag).reshape(b * self.stem_channels,
-                                                         t_prime, n_freq)
-            rec = torch.istft(
-                spectrum.transpose(-1, -2).contiguous(), n_fft=n_fft,
-                hop_length=hop, win_length=win, window=window, center=True, length=w,
-            )
+        real, imag = out.float().chunk(2, dim=1)
+        spectrum = torch.complex(real, imag).reshape(b * self.stem_channels, t_prime, n_freq)
+        rec = torch.istft(
+            spectrum.transpose(-1, -2).contiguous(), n_fft=n_fft,
+            hop_length=hop, win_length=win, window=window, center=True, length=w,
+        )
         return self.to_latent(rec.reshape(b, self.stem_channels, w).to(z_tok.dtype))
 
 
@@ -233,7 +231,7 @@ class LeWMModel(nn.Module):
     """Denoise synthetic corruptions in the shared encoder's latent space."""
 
     def __init__(self, encoder, aux=None, predictor=None, engine=None,
-                 amp=None, score_mode="l1", freeze_encoder=False,
+                 score_mode="l1", freeze_encoder=False,
                  backbone=None, freeze_backbone=False):
         super().__init__()
         self.backbone = backbone if backbone is not None else nn.Identity()
@@ -244,7 +242,6 @@ class LeWMModel(nn.Module):
         self.train()
         self.total_stride = getattr(self.backbone, "total_stride", 1) * encoder.total_stride
         self.score_mode = normalize_score_mode(score_mode)
-        self.amp = dict(amp or {})
         self.engine = TorchSubAnomalyMaskCollator(**(engine or {}))
         self.anti_collapse = "sigreg"
 
@@ -328,15 +325,9 @@ class LeWMModel(nn.Module):
             "predicted": self.prediction(latent, self.action(latent)),
         }
 
-    @torch.no_grad()
     def score(self, x):
         """Score the observed window with the action proposed by its auxiliary head."""
-        was_training = self.training
-        self.eval()
-        try:
-            with score_autocast(x, self.amp):
-                outputs = self(x)
+        with evaluation_mode(self):
+            outputs = self(x)
             return residual_scores(outputs["predicted"], outputs["known_latents"],
                                    self.score_mode, stride=self.total_stride)
-        finally:
-            self.train(was_training)

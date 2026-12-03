@@ -96,7 +96,9 @@ def _phase_config(shared, override, phase, index, base_dir):
         raise ValueError("amp.dtype must be torch.bfloat16 or torch.float16")
     resolved["amp"] = amp
     if framework["name"] in ("lewm", "lewm_guided_forecasting"):
-        framework.setdefault("amp", amp)
+        score_amp = framework.pop("amp", amp)
+        if isinstance(resolved.get("evaluator"), dict):
+            resolved["evaluator"].setdefault("amp", score_amp)
 
     for key, default in (("optimizer", {"name": "adamw"}), ("scheduler", {"name": "constant"})):
         resolved.setdefault(key, default)

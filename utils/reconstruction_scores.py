@@ -38,10 +38,3 @@ def residual_scores(prediction, target, mode, *, stride=1, offset=0):
         errors = errors.repeat_interleave(stride, dim=-1)
     return {"fused": fused, "signals": {f"channel/{i}": e for i, e in enumerate(errors.unbind(1))},
             "offset": offset}
-
-
-def score_autocast(x, amp):
-    dtype = amp.get("dtype", "torch.bfloat16")
-    if isinstance(dtype, str):
-        dtype = getattr(torch, dtype.removeprefix("torch."))
-    return torch.autocast(x.device.type, enabled=amp.get("enabled", False), dtype=dtype)

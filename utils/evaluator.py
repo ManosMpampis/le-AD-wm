@@ -14,7 +14,7 @@ from metrics.metrics import METRIC_NAMES, combine_all_evaluation_scores
 from utils.common_config import get_val_dataloader
 from utils.decision_trace import DecisionTrace
 from utils.evaluation_artifacts import write_plan_artifacts
-from utils.timeseries_aggregation import TimeseriesAggregator, evaluation_mode
+from utils.timeseries_aggregation import TimeseriesAggregator
 
 
 def _positive_integer(value, name):
@@ -34,10 +34,11 @@ def _covered(result):
 
 
 class EvaluationPlan:
-    def __init__(self, name, config, device):
+    def __init__(self, name, config, device, amp=None):
         self.name = name
         self.config = dict(config)
         self.device = device
+        self.amp = amp
         self.input_window = _positive_integer(config.get("input_window"), f"{name}.input_window")
         self.stride = _positive_integer(config.get("stride"), f"{name}.stride")
         self.metric_window_size = _positive_integer(config.get("metric_window_size", 100),
@@ -68,6 +69,7 @@ class EvaluationPlan:
             reduction=self.config.get("reduction"),
             require_non_overlap=self.require_non_overlap,
             device=self.device,
+            amp=self.amp,
         )
 
     def dataset(self, series):
@@ -109,7 +111,7 @@ class Evaluator:
                 raise ValueError("plan names must be single directory names")
             plan = _mapping(plan, name)
             if plan.get("enabled", True):
-                self.plans[name] = EvaluationPlan(name, plan, self.device)
+                self.plans[name] = EvaluationPlan(name, plan, self.device, options.get("amp"))
         if not self.plans:
             raise ValueError("configure at least one enabled evaluation plan")
         self.calibration = {}
@@ -202,21 +204,20 @@ class Evaluator:
         """Replay each complete window in chronological order with independent plan state."""
         thresholds = self._thresholds(calibration)
         snapshots, traces = {}, {}
-        with evaluation_mode(model):
-            for name, plan in self.plans.items():
-                mapped = plan.dataset(dataset)
-                aggregator = plan.aggregator()
-                aggregator.reset(len(mapped.data), len(mapped))
-                trace = DecisionTrace(name, aggregator.axis, mapped.targets, thresholds[name])
-                for batch in self._loader(mapped):
-                    for index, affected in aggregator.update(model, batch):
-                        labels = mapped.labels_for(aggregator.intervals[affected],
-                                                   plan.label_rule, plan.label_threshold)
-                        trace.record(aggregator, index, affected, labels)
-                snapshot = plan.add_labels(aggregator.result(), mapped)
-                snapshot["decisions"] = _covered(snapshot) & (snapshot["scores"] >= thresholds[name])
-                snapshots[name] = snapshot
-                traces[name] = trace.result()
+        for name, plan in self.plans.items():
+            mapped = plan.dataset(dataset)
+            aggregator = plan.aggregator()
+            aggregator.reset(len(mapped.data), len(mapped))
+            trace = DecisionTrace(name, aggregator.axis, mapped.targets, thresholds[name])
+            for batch in self._loader(mapped):
+                for index, affected in aggregator.update(model, batch):
+                    labels = mapped.labels_for(aggregator.intervals[affected],
+                                               plan.label_rule, plan.label_threshold)
+                    trace.record(aggregator, index, affected, labels)
+            snapshot = plan.add_labels(aggregator.result(), mapped)
+            snapshot["decisions"] = _covered(snapshot) & (snapshot["scores"] >= thresholds[name])
+            snapshots[name] = snapshot
+            traces[name] = trace.result()
         self.live_results, self.traces = snapshots, traces
         return snapshots
 

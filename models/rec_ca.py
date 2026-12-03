@@ -2,12 +2,13 @@
 
 import torch
 
-from models.cross_attention_tcn import CrossAttentionTCNLeWM
+from models.lw_guided_forecasting import CrossAttentionLeWM
 from models.recon_head import build_mirrored_head
+from models.scoring import evaluation_mode
 from utils.reconstruction_scores import reconstruction_score_map
 
 
-class RecCALeWM(CrossAttentionTCNLeWM):
+class RecCALeWM(CrossAttentionLeWM):
     """Shared frozen phase-one encoder; independent Rec/CA heads.
 
     Crops use raw input timesteps. Only history enters K/V. Future features
@@ -56,18 +57,12 @@ class RecCALeWM(CrossAttentionTCNLeWM):
         out.update(rec_full=rec, rec_target=full_target, rec_future=rec[..., a:b])
         return out
 
-    @torch.no_grad()
     def score(self, x):
-        """Mean of Rec and CA residuals on the future span; fp32 only."""
-        was_training = self.training
-        self.eval()
-        try:
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                out = self(x)
-                _, (a, b) = self.crop_ranges(x.size(-1))
-                rec, _ = reconstruction_score_map(out["rec_future"], out["rec_target"][..., a:b], self.score_mode)
-                ca, _ = reconstruction_score_map(out["recon"], out["target"], self.score_mode)
-                rec, ca = [s.repeat_interleave(self.total_stride, -1) for s in (rec, ca)]
-                return {"fused": (rec + ca) / 2, "signals": {"rec": rec, "ca": ca}}
-        finally:
-            self.train(was_training)
+        """Mean of Rec and CA residuals on the future span."""
+        with evaluation_mode(self):
+            out = self(x)
+            _, (a, b) = self.crop_ranges(x.size(-1))
+            rec, _ = reconstruction_score_map(out["rec_future"], out["rec_target"][..., a:b], self.score_mode)
+            ca, _ = reconstruction_score_map(out["recon"], out["target"], self.score_mode)
+            rec, ca = [s.repeat_interleave(self.total_stride, -1) for s in (rec, ca)]
+            return {"fused": (rec + ca) / 2, "signals": {"rec": rec, "ca": ca}}
