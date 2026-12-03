@@ -1,34 +1,25 @@
 # AGENTS.md
 
-## What this repo is
+This repository uses Python and PyTorch to test LeWM approaches to time-series anomaly detection. The integration is being rebuilt around the workflows below. When reconnecting components, preserve experiment behavior and focus changes on the interfaces between them.
 
-Python/PyTorch research code for time-series anomaly detection built around a
-lewm: dense latent prediction learns how a machine's
-telemetry behaves; anomalies are latent-prediction surprise localized at
-sub-window granularity. At the same time trained actions on how the timeseries change overtime can propose only in normal behaviour.
+## Intended workflow
 
-## Environment
+- **Entry point.** Run `./venv/bin/python lewm_reconstruction.py` from the repository root for the two-phase SMD experiment. The script calls `lewm.py` for each phase and passes the best-validation encoder checkpoint into reconstruction. Keep the checkpoint source and freeze setting explicit across that handoff. `Scorer.py` runs final calibration and evaluation and can replay a saved inference checkpoint.
+- **Configuration and construction.** Keep shared settings and both phases in `configs/smd_reconstruction.yml`. Write the experiment's effective settings in this file. Start with `utils/config.py` when changing config resolution or run paths, `utils/common_config.py` for data and training factories, and `models/builders.py` for model construction.
+- **Training.** `Trainer` in `utils/trainer.py` owns the fit loop, validation loss, evaluation cadence and checkpoint lifecycle. It delegates anomaly evaluation to `Evaluator` and snapshot writes to `Checkpoints` in `utils/checkpointing.py`. Keep validation loss, calibrated test metrics and oracle test metrics distinguishable in logs and checkpoint metadata. Treat encoder transfer and full-run resume as distinct operations.
 
-- Python 3.14 venv in `venv/` (no requirements.txt). Use `./venv/bin/python`.
-  Torch 2.x, CUDA available on this machine.
-- No test framework by convention: verification = short training-config runs
-  plus committed assertion scripts under `tests/` (plain python, no pytest).
-- `.gitignore` excludes `*.csv`, `datasets/`, `results/`, `venv/`.
+## Scoring, evaluation and online inference
 
-## Data and output paths
+- **Model scoring.** Put model-specific training and anomaly scoring in `models/` and objectives in `losses/`. The shared inference path calls `model.score` with tensors shaped `(batch, channels, time)`. When wiring a model, verify that the loader yields the expected inputs, the loss consumes the training outputs, and the score rows supplied to the aggregator have a defined time axis and placement within the input window.
+- **Aggregation.** `TimeseriesAggregator` in `utils/timeseries_aggregation.py` maps window scores onto a timestep or window axis and tracks overlap and coverage. Use it for both chronological online updates and full-series evaluation. Keep state independent per stream and plan, and reset it when starting a new series or pass.
+- **Evaluation plans.** `Evaluator` in `utils/evaluator.py` can run several named plans against the same model. Each plan combines its own `TimeseriesAggregator` with `MappingDataset` in `data/mapping_dataset.py`, which rewindows inputs and maps labels onto the score axis. Keep scores and labels aligned through stride, crop, latency and coverage. Fit normalization on the training split and reuse it for later splits. Calibrate each plan on train-side data. Report thresholds derived from test labels separately as oracle results.
 
-- `datasets/` and `results/` are **symlinks outside this repo**. Never replace
-  them with real directories or commit them.
-- `configs/env.yml` sets `root_dir: results/`. JEPA runs write to
-  `results/<dataset>/<version>/<fname>/jepa*/`: `checkpoint.pth.tar`,
-  `model.pth.tar`, `calibration.json`, `scores.npz`, `metrics.json`, TensorBoard.
-- SMD read from `datasets/SMD/{train,test,test_label}/machine-*.txt`
-  (`data/jepa_dataset.py`; headerless CSV — reads use `header=None`).
-- `pretext_results/` preserves historical pretext summary CSVs.
+## Verification
 
-## Agents file paths
+Run checks from the repository root with `./venv/bin/python` when the local environment is available. Use `.python-version` and `requirements.txt` when setting up an environment. The existing checks are standalone `tests/check_*.py` scripts. Run the scripts that cover the interfaces you touch and report any baseline failures you encounter.
 
-The agents can make a memory bank or md file or photos or any other file type they prefer inside a dedicated folder that they know that they can use. All these kind of files like, helping scripts for writing and extract info, glossary.md, generated tickets and specs report etc will be there. The initial directory will be AGENTIC_DOCS and there will have all the main files it need to understand the repo, the specs and new tickes. Then inside there the agents will make new directories when they think that a new piece of info need to be saved that is not already be part of specific themes that are already in another directory.
-An example is, in a conversation we have the agend help with the report of different experiments but already in the AGENTIC_DOCS we have the ARCHITECTURE_EXPERIMENTS. There may have some initial architecture exploration about the experiments but the report is something totaly different and MUST be writen elseware. A small md file should be generated in each new folder in order to be easier to distinguish what is good to be written or not in there.
+For a workflow change, verify the affected public entry point with a short CPU run and small data. Check that it builds the selected model, trains and validates, writes a checkpoint, and can load it for the requested resume or scoring path. For multi-phase runs, verify the checkpoint passed between phases. When changing evaluation cadence, exercise an epoch with evaluation and one without it. For evaluation changes, use a small labeled series to check score and label alignment, calibration and agreement between full-series and incremental aggregation for the same windows.
 
-Keep in mind that this is not for the actual scripts. If I said to you to make something related to already made scripts in the codebase you still make it in the codebase and tested it properly.
+## Agent files
+
+Keep agent notes, research, specs, tickets, experiment reports and their helper files under `AGENTIC_DOCS/`. Put shared project context at its root and use a dedicated subdirectory for each distinct topic. Add a short Markdown file describing what belongs in each new subdirectory. Put changes to project scripts alongside the code they serve and verify them there. Keep datasets and generated run outputs out of Git, and preserve existing local `datasets/` and `results/` links.
