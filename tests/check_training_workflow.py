@@ -302,7 +302,7 @@ def check_evaluation(reconstruction, final, raw_train, labels, plans):
             assert values.keys() == {"calibrated", "oracle"}
             assert values["calibrated"]["threshold"] == row["calibration"][name]["threshold"]
     assert history[-1]["calibration"] == final["calibration"]
-    assert final["inference"]["score_spans"] == {name: [0, EVALUATION_WINDOW] for name in plans}
+    assert final["inference"]["evaluator"]["plans"] == plans
     result_dir = reconstruction / "evaluation" / f"epoch_{final['epoch']:06d}"
     torch.set_num_threads(1)
     model = get_model(final["inference"]["framework"]).eval()
