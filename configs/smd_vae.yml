@@ -83,7 +83,12 @@ criterion:
 evaluator:
   batch_size: 128
   calibration_quantile: 0.99
-  metrics: [f1_score, Event F1]
+  metrics: [
+    "accuracy", "precision", "recall", "f1_score", "f05_score", "tp", "fp", "fn", "tn", "Event F1", "MCC",
+    "R_AUC_ROC", "R_AUC_PR", "VUS_ROC", "VUS_PR", "Affiliation precision", "Affiliation recall",
+    "pa_accuracy", "pa_precision", "pa_recall", "pa_f1_score", "pa_latency", "pa_Event F1", "pa_MCC",
+    "pa_Affiliation precision", "pa_Affiliation recall"
+  ]
   artifacts:
     enabled: false  # Scorer writes final reports to the run directory.
     output_dir: null
@@ -122,7 +127,7 @@ evaluator:
       enabled: true
       axis: window
       input_window: 256
-      stride: 32
+      stride: 10
       crop: [0, 256]
       latency_offset: 0
       include_last_window: true

@@ -113,7 +113,12 @@ criterion:
 evaluator:
   batch_size: 128
   calibration_quantile: 0.99
-  metrics: [f1_score, Event F1]
+  metrics: [
+    "accuracy", "precision", "recall", "f1_score", "f05_score", "tp", "fp", "fn", "tn", "Event F1", "MCC",
+    "R_AUC_ROC", "R_AUC_PR", "VUS_ROC", "VUS_PR", "Affiliation precision", "Affiliation recall",
+    "pa_accuracy", "pa_precision", "pa_recall", "pa_f1_score", "pa_latency", "pa_Event F1", "pa_MCC",
+    "pa_Affiliation precision", "pa_Affiliation recall"
+  ]
   artifacts:
     enabled: false  # Scorer writes final reports to the run directory.
     output_dir: null
@@ -123,10 +128,10 @@ evaluator:
     timeseries:
       enabled: true
       axis: timestep
-      input_window: 240
-      stride: 32
-      crop: [160, 240]
-      latency_offset: 0
+      input_window: 384
+      stride: 10
+      crop: null
+      latency_offset: 256
       include_last_window: true
       require_non_overlap: false
       reduction: null
@@ -137,10 +142,10 @@ evaluator:
     non_overlap_window:
       enabled: true
       axis: timestep
-      input_window: 240
-      stride: 240
-      crop: [160, 240]
-      latency_offset: 0
+      input_window: 384
+      stride: 128
+      crop: null
+      latency_offset: 256
       include_last_window: false
       require_non_overlap: true
       reduction: null
@@ -151,10 +156,10 @@ evaluator:
     window:
       enabled: true
       axis: window
-      input_window: 240
-      stride: 32
-      crop: [160, 240]
-      latency_offset: 0
+      input_window: 384
+      stride: 10
+      crop: null
+      latency_offset: 256
       include_last_window: true
       require_non_overlap: false
       reduction: mean
