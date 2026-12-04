@@ -39,8 +39,8 @@ class ReconstructionBaseline(nn.Module):
             self.encoder.eval()
         return self
 
-    def score_span(self, window):
-        return 0, window
+    def score_length(self, window):
+        return window
 
     def forward(self, x, sample=None):
         z = self.encoder(self.backbone(x))

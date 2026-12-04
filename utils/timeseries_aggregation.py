@@ -9,10 +9,8 @@ import torch
 class TimeseriesAggregator:
     """Accumulate complete windows using one placement rule in either pass.
 
-    A model score is a dict with a real-valued tensor `fused` of shape
-    (batch, raw timesteps). A cropped row specifies its window-relative
-    `offset`. The optional plan crop intersects this native span before
-    signed latency is applied and the resulting span is clipped to the series.
+    Model scores have shape (batch, raw timesteps). The plan crop slices each
+    score row before signed latency shifts it on the series axis.
     """
 
     def __init__(self, input_window, *, axis="timestep", crop=None, latency_offset=0,
@@ -56,12 +54,9 @@ class TimeseriesAggregator:
                           np.column_stack((self.indices, self.indices + 1)))
         self._last_scored_end = 0
 
-    def _score_rows(self, output):
-        fused = output["fused"]
-        offset = output.get("offset", 0)
-        left = max(offset, self.crop[0])
-        right = min(offset + fused.shape[1], self.crop[1])
-        values = fused[:, left - offset:max(left, right) - offset]
+    def _score_rows(self, scores):
+        left, right = self.crop
+        values = scores[:, left:right]
         if torch.is_tensor(values):
             values = values.detach().cpu()
             if values.dtype == torch.bfloat16:
@@ -69,9 +64,9 @@ class TimeseriesAggregator:
             values = values.numpy()
         return values, left + self.latency_offset
 
-    def update_record(self, output, starts, indices):
+    def update_record(self, scores, starts, indices):
         """Consume a batch in chronological order, yielding each affected output slice."""
-        scores, offset = self._score_rows(output)
+        scores, offset = self._score_rows(scores)
         for row, start, index in zip(scores, starts, indices, strict=True):
             start, index = int(start), int(index)
             self.input_intervals[index] = (start, start + self.input_window)
@@ -102,8 +97,8 @@ class TimeseriesAggregator:
         x = batch["ts_org"].to(self.device, dtype=torch.float32).transpose(1, 2).contiguous()
         meta = batch["meta"]
         with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
-            output = model.score(x)
-        return self.update_record(output, meta["start_idx"], meta["index"])
+            scores = model.score(x)
+        return self.update_record(scores, meta["start_idx"], meta["index"])
 
     def evaluate_ts(self, model, dataloader):
         """Score a dataset in batches and return the final accumulated state."""

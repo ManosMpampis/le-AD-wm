@@ -319,7 +319,7 @@ def check_evaluation(reconstruction, final, raw_train, labels, plans):
             starts.append(end)
         windows = torch.from_numpy(np.stack([train[start:start + window] for start in starts])).float()
         with torch.no_grad():
-            rows = torch.cat([model.score(batch.transpose(1, 2).contiguous())["fused"]
+            rows = torch.cat([model.score(batch.transpose(1, 2).contiguous())
                               for batch in windows.split(4)]).numpy()
         left, right = plan.get("crop", (0, window))
         contributions = [[] for _ in train]

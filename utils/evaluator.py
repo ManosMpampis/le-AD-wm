@@ -127,8 +127,8 @@ class Evaluator:
     def check_plans(self, model, *series):
         for name, plan in self.plans.items():
             aggregator = plan.aggregator()
-            start, end = model.score_span(plan.input_window)
-            left, right = max(start, aggregator.crop[0]), min(end, aggregator.crop[1])
+            left, right = aggregator.crop
+            right = min(right, model.score_length(plan.input_window))
             if left >= right:
                 raise ValueError(f"{name} crop does not intersect model score span")
             for dataset in series:

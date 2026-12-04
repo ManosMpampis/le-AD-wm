@@ -64,8 +64,8 @@ class ReconModel(nn.Module):
             self.encoder.eval()
         return self
 
-    def score_span(self, window):
-        return 0, window
+    def score_length(self, window):
+        return window
 
     def reconstruct(self, x):
         return self(x)["recon"]
@@ -91,19 +91,13 @@ class ReconModel(nn.Module):
             aux_stride = getattr(self.aux, "stride", 1)
             flags = (logits > 0).repeat_interleave(aux_stride, dim=-1)[..., :z.size(-1)]
             stride = self.total_stride
-            fused = x.new_zeros((x.size(0), x.size(-1)), dtype=torch.float32)
-            errors = x.new_zeros(x.shape, dtype=torch.float32)
+            scores = x.new_zeros((x.size(0), x.size(-1)), dtype=torch.float32)
             for i, row in enumerate(flags.tolist()):
                 for left, right in _connected_components_1d(row):
                     raw = slice(left * stride, right * stride)
                     prediction = self.head(z[i:i + 1, :, left:right])
-                    crop = residual_scores(prediction, x[i:i + 1, :, raw], self.score_mode)
-                    fused[i, raw] = crop["fused"][0]
-                    for ch, signal in enumerate(crop["signals"].values()):
-                        errors[i, ch, raw] = signal[0]
-            return {"fused": fused,
-                    "signals": {f"channel/{i}": errors[:, i] for i in range(errors.size(1))},
-                    "offset": 0}
+                    scores[i, raw] = residual_scores(prediction, x[i:i + 1, :, raw], self.score_mode)[0]
+            return scores
 
     def score_with_flag(self, x):
         return self.score(x)

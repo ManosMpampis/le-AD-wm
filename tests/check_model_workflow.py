@@ -40,7 +40,7 @@ def check_mirrored(x):
     optimizer.step()
     for key, value in model.encoder.state_dict().items():
         torch.testing.assert_close(value, encoder_state[key], rtol=0, atol=0)
-    assert model.score(x)["fused"].shape == (len(x), x.shape[-1])
+    assert model.score(x).shape == (len(x), x.shape[-1])
     assert model.training and not model.encoder.training
 
 
@@ -71,9 +71,8 @@ def check_baseline(name, x):
     assert not torch.equal(decoder_parameter, decoder_before)
     encoder_state = {k: v.clone() for k, v in model.encoder.state_dict().items()}
     first, second = model.score(x), model.score(x)
-    assert first["offset"] == 0
-    assert first["fused"].shape == (len(x), x.shape[-1])
-    torch.testing.assert_close(first["fused"], second["fused"], rtol=0, atol=0)
+    assert first.shape == (len(x), x.shape[-1])
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
     assert model.training
     for key, value in model.encoder.state_dict().items():
         torch.testing.assert_close(value, encoder_state[key], rtol=0, atol=0)
@@ -101,8 +100,8 @@ def check_latent_pretraining(x, domain):
     for module in (model.aux, model.encoder, model.predictor):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
     score = model.score(x)
-    assert score["offset"] == 0 and score["fused"].shape == (len(x), x.shape[-1])
-    torch.testing.assert_close(score["fused"][:, 0], score["fused"][:, 3])
+    assert score.shape == (len(x), x.shape[-1])
+    torch.testing.assert_close(score[:, 0], score[:, 3])
     assert model.training
 
     model.eval()
@@ -131,7 +130,7 @@ def check_guided(x, frozen):
     )
     model.train()
     assert model.encoder.training is not frozen
-    assert model.score_span(x.shape[-1]) == (32, 48)
+    assert model.score_length(x.shape[-1]) == 16
     outputs = model.fit(x)
     assert outputs["known_latents"].shape == (len(x), 6, 8)
     assert outputs["unknown_latents"].shape == outputs["predicted"].shape == (len(x), 6, 4)
@@ -150,12 +149,12 @@ def check_guided(x, frozen):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in projection.parameters())
     assert any(p.grad is not None for p in model.encoder.parameters()) is not frozen
     scored = model.score(x)
-    assert scored["offset"] == 32 and scored["fused"].shape == (len(x), 16)
+    assert scored.shape == (len(x), 16)
     model.eval()
     with torch.no_grad():
         fitted = model.fit(x)
     expected = (fitted["predicted"] - fitted["unknown_latents"]).abs().mean(dim=1)
-    torch.testing.assert_close(scored["fused"][:, ::4], expected)
+    torch.testing.assert_close(scored[:, ::4], expected)
     try:
         model.validate_window(44)
     except ValueError as exc:

@@ -5,7 +5,7 @@ import torch
 from models.lw_guided_forecasting import CrossAttentionLeWM
 from models.recon_head import build_mirrored_head
 from models.scoring import evaluation_mode
-from utils.reconstruction_scores import reconstruction_score_map
+from utils.reconstruction_scores import residual_scores
 
 
 class RecCALeWM(CrossAttentionLeWM):
@@ -62,7 +62,6 @@ class RecCALeWM(CrossAttentionLeWM):
         with evaluation_mode(self):
             out = self(x)
             _, (a, b) = self.crop_ranges(x.size(-1))
-            rec, _ = reconstruction_score_map(out["rec_future"], out["rec_target"][..., a:b], self.score_mode)
-            ca, _ = reconstruction_score_map(out["recon"], out["target"], self.score_mode)
-            rec, ca = [s.repeat_interleave(self.total_stride, -1) for s in (rec, ca)]
-            return {"fused": (rec + ca) / 2, "signals": {"rec": rec, "ca": ca}}
+            rec = residual_scores(out["rec_future"], out["rec_target"][..., a:b], self.score_mode)
+            ca = residual_scores(out["recon"], out["target"], self.score_mode)
+            return ((rec + ca) / 2).repeat_interleave(self.total_stride, dim=-1)

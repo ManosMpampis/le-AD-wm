@@ -100,9 +100,9 @@ class CrossAttentionLeWM(nn.Module):
             self.encoder.eval()
         return self
 
-    def score_span(self, window):
-        _, target = self.validate_window(window)
-        return target
+    def score_length(self, window):
+        _, (start, end) = self.validate_window(window)
+        return end - start
 
     def forward(self, x):
         context, target = self.validate_window(x.size(-1))
@@ -119,18 +119,16 @@ class CrossAttentionLeWM(nn.Module):
             "predicted": self.predictor(attended),
             "action": {"act": query, "film": None, "act_output": None},
             "targets": {"reconstruction": expected},
-            "offset": target[0],
         }
 
     def fit(self, x):
         return self(x)
 
     def score(self, x):
-        """Score the target crop only, placing one token score per raw stride cell."""
+        """Return target scores at raw timestep resolution."""
         with evaluation_mode(self):
             outputs = self(x)
             return residual_scores(
                 outputs["predicted"], outputs["targets"]["reconstruction"], self.score_mode,
                 stride=1 if self.target == "input" else self.total_stride,
-                offset=outputs["offset"],
             )

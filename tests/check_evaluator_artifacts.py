@@ -25,7 +25,7 @@ class Model(torch.nn.Module):
 
     def score(self, x):
         self.calls += 1
-        return {"fused": x[:, 0, :1].expand_as(x[:, 0])}
+        return x[:, 0, :1].expand_as(x[:, 0])
 
 
 def decode(html, pattern):

@@ -25,7 +25,7 @@ class Model(torch.nn.Module):
     def score(self, x):
         assert self.training and not torch.is_grad_enabled()
         self.seen.extend(x[:, 0, 0].cpu().tolist())
-        return {"fused": x[:, 0, self.crop:], "offset": self.crop}
+        return x[:, 0, self.crop:]
 
 
 def reference(series, labels, crop, latency, stride, include_last, axis):
@@ -63,7 +63,7 @@ def check_alignment():
     labels[7:10] = 1
     for crop, latency, stride in ((0, 0, 4), (2, 1, 3), (2, -4, 3), (0, 0, 8)):
         include_last = stride < 6
-        common = {"input_window": 6, "latency_offset": latency}
+        common = {"input_window": 6, "latency_offset": crop + latency}
         plans = {
             "timeseries": dict(common, axis="timestep", stride=stride, include_last_window=include_last),
             "window": dict(common, axis="window", stride=stride, include_last_window=include_last),

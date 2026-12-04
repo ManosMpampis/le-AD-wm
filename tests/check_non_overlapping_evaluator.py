@@ -15,7 +15,7 @@ from utils.evaluator import Evaluator
 
 class Model(torch.nn.Module):
     def score(self, windows):
-        return {"fused": windows[:, 0]}
+        return windows[:, 0]
 
 
 def preset(**settings):
@@ -98,7 +98,7 @@ def main():
 
     class LowPrecisionScore(Model):
         def score(self, windows):
-            return {"fused": windows[:, 0].to(torch.bfloat16)}
+            return windows[:, 0].to(torch.bfloat16)
 
     assert evaluator.calibrate(LowPrecisionScore(), series)["non_overlap"]["covered_count"] == 8
     print("Non-overlap, label rules, coverage warnings, short series and bfloat16 scores passed.")

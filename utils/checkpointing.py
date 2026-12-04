@@ -65,7 +65,7 @@ def inference_metadata(config, dataset, model, evaluator=None):
     }
     if evaluator is not None:
         result["evaluator"] = config["evaluator"]
-        result["score_spans"] = {name: list(model.score_span(plan.input_window))
+        result["score_spans"] = {name: [0, model.score_length(plan.input_window)]
                                  for name, plan in evaluator.plans.items()}
     return result
 
