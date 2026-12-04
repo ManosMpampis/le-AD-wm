@@ -55,6 +55,12 @@ for labels in (np.zeros(4, dtype=int), np.ones(4, dtype=int)):
         assert result[key] is None
     assert np.isfinite(result["pa_latency"])
 
+labels = np.ones(256, dtype=np.uint8)
+scores = np.zeros(256)
+scores[-1] = 1
+with np.errstate(over="raise", divide="raise"):
+    assert combine_all_evaluation_scores(scores, labels, 1, metrics=["pa_latency"])["pa_latency"] == 255 / 256
+
 # The MCC denominator used to overflow int64 for long timeseries.
 labels = np.tile([0, 0, 1, 1], 100_000)
 predictions = np.tile([0, 1, 1, 1], 100_000)

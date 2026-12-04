@@ -73,7 +73,8 @@ class EvaluationPlan:
         )
 
     def dataset(self, series):
-        return MappingDataset(series, self.input_window, self.stride, self.include_last)
+        return MappingDataset(series, self.input_window, self.stride, self.include_last,
+                              defer_tail=self.require_non_overlap)
 
     def add_labels(self, result, dataset):
         keep = _covered(result)
@@ -140,7 +141,8 @@ class Evaluator:
 
     def _score_plan(self, model, series, plan, split):
         dataset = plan.dataset(series)
-        result = plan.aggregator().evaluate_ts(model, self._loader(dataset))
+        result = plan.aggregator().evaluate_ts(model, self._loader(dataset),
+                                               log=self.logger.log if self.logger else None)
         if not _covered(result).any():
             raise ValueError(f"evaluation plan {plan.name!r} has no covered {split} scores "
                              f"({len(dataset.data)} timesteps, input window {plan.input_window})")
@@ -186,10 +188,13 @@ class Evaluator:
         keep = _covered(result)
         scores, labels = result["scores"][keep], result["labels"][keep]
         intervals = result["intervals"][keep]
-        has_gaps = (not keep.all() or np.any(intervals[1:, 0] > intervals[:-1, 1])
-                    or intervals[0, 0] > 0 or intervals[-1, 1] < result["input_intervals"][-1, 1])
-        if self.logger is not None and has_gaps:
-            self.logger.log(f"Warning: {plan.name} has gaps in score coverage. Metrics use the covered observations.")
+        start = intervals[0, 0]
+        interior = np.maximum(0, intervals[1:, 0] - intervals[:-1, 1]).sum()
+        tail = result["series_length"] - intervals[-1, 1]
+        if self.logger is not None and (start or interior or tail):
+            self.logger.log(f"Warning: {plan.name} has gaps in score coverage "
+                            f"(unscored timesteps: start={start}, interior={interior}, tail={tail}). "
+                            "Metrics use the covered observations.")
         oracle = self._oracle_threshold(scores, labels)
         return {
             source: {
@@ -207,13 +212,11 @@ class Evaluator:
         for name, plan in self.plans.items():
             mapped = plan.dataset(dataset)
             aggregator = plan.aggregator()
-            aggregator.reset(len(mapped.data), len(mapped))
             trace = DecisionTrace(name, aggregator.axis, mapped.targets, thresholds[name])
-            for batch in self._loader(mapped):
-                for index, affected in aggregator.update(model, batch):
-                    labels = mapped.labels_for(aggregator.intervals[affected],
-                                               plan.label_rule, plan.label_threshold)
-                    trace.record(aggregator, index, affected, labels)
+            for index, affected in aggregator.iter_updates(model, self._loader(mapped)):
+                labels = mapped.labels_for(aggregator.intervals[affected],
+                                           plan.label_rule, plan.label_threshold)
+                trace.record(aggregator, index, affected, labels)
             snapshot = plan.add_labels(aggregator.result(), mapped)
             snapshot["decisions"] = _covered(snapshot) & (snapshot["scores"] >= thresholds[name])
             snapshots[name] = snapshot

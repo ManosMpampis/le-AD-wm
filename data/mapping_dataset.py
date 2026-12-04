@@ -7,7 +7,7 @@ from torch.utils.data import Dataset
 class MappingDataset(Dataset):
     """A read-only chronological view of an already preprocessed series."""
 
-    def __init__(self, dataset, input_window, stride, include_last_window=False):
+    def __init__(self, dataset, input_window, stride, include_last_window=False, *, defer_tail=False):
         data = dataset if isinstance(dataset, np.ndarray) else dataset.data
         self.data = np.asarray(data)
         if self.data.ndim != 2:
@@ -22,11 +22,17 @@ class MappingDataset(Dataset):
         self.input_window = input_window
         last_start = len(self.data) - input_window
         self.starts = list(range(0, last_start + 1, stride))
+        self.tail = None
         if include_last_window and self.starts and self.starts[-1] != last_start:
-            self.starts.append(last_start)
+            if defer_tail:
+                self.tail = self._window(last_start, len(self.starts))
+            else:
+                self.starts.append(last_start)
 
     def __getitem__(self, index):
-        start = self.starts[index]
+        return self._window(self.starts[index], index)
+
+    def _window(self, start, index):
         end = start + self.input_window
         return {"ts_org": self.data[start:end],
                 "meta": {"start_idx": start, "index": index}}

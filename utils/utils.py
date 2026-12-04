@@ -174,7 +174,8 @@ class ProgressMeter(object):
         return '[' + fmt + '/' + fmt.format(num_batches) + ']'
 
 class Logger:
-    def __init__(self, version, verbose=1, file_path="./", use_tensorboard=True, file_name='log', delete_files=False):
+    def __init__(self, version, verbose=1, file_path="./", use_tensorboard=True, file_name='log',
+                 delete_files=False, *, append=False):
 
         self.verbose = verbose
         self.use_tensorboard = use_tensorboard
@@ -184,7 +185,15 @@ class Logger:
         self.log_dir = os.path.join(file_path)
         self.file_name = file_name
         self.delete_files = delete_files
-        self._init_logger()
+        self.experiment = None
+        self.logger = logging.Logger(f"{self.name}:{os.path.abspath(self.log_dir)}:{self.file_name}",
+                                     level=logging.INFO)
+        self.logger.propagate = False
+        try:
+            self._init_logger(append)
+        except BaseException:
+            self.finalize()
+            raise
 
     @property
     def name(self):
@@ -194,14 +203,7 @@ class Logger:
     def version(self):
         return self._version
         
-    def _init_logger(self):
-        self.logger = logging.getLogger(name=f"{self.name}:{os.path.abspath(self.log_dir)}")
-        for old_handler in self.logger.handlers[:]:
-            old_handler.close()
-            self.logger.removeHandler(old_handler)
-        self.logger.setLevel(logging.INFO)
-        self.logger.propagate = False
-
+    def _init_logger(self, append):
         # create file handler
         if self.verbose == 0:
             h = logging.NullHandler()
@@ -220,7 +222,8 @@ class Logger:
             self.logger.addHandler(h)
         if self.verbose >= 2:
             mkdir_if_missing(self.log_dir)
-            h = logging.FileHandler(os.path.join(self.log_dir, f"{self.file_name}.txt"))
+            h = logging.FileHandler(os.path.join(self.log_dir, f"{self.file_name}.txt"),
+                                    mode="a" if append else "w", encoding="utf-8")
             h.setLevel(logging.INFO)
             # set file formatter
             fmt = "[%(asctime)s]: %(message)s"
@@ -329,11 +332,13 @@ class Logger:
                                             purge_step=completed_epoch + 1)
 
     def finalize(self, eval_every_n_epoch: int = 50):
-        handlers = self.logger.handlers[:]
-        for handler in handlers:
-            handler.close()
+        if self.logger.disabled:
+            return
+        self.logger.disabled = True
+        for handler in self.logger.handlers[:]:
             self.logger.removeHandler(handler)
-        if self.use_tensorboard:
+            handler.close()
+        if self.experiment is not None:
             self.experiment.flush()
             self.experiment.close()
             if self.delete_files:

@@ -159,7 +159,7 @@ def main(args, update_dictionary=None, *, phase_config=None, minimum_window=None
     if checkpoint is not None:
         _copy_resume_history(resume_path, directory, checkpoint)
     logger = Logger(config["version"], verbose=3, file_path=directory,
-                    use_tensorboard=config.get("tensorboard", True))
+                    use_tensorboard=config.get("tensorboard", True), append=checkpoint is not None)
     try:
         with (directory / "config.yml").open("w") as stream:
             yaml.safe_dump(config, stream, sort_keys=False)

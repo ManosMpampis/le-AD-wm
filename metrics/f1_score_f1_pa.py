@@ -54,7 +54,8 @@ def get_adjust_F1PA(pred, gt):
     accuracy = accuracy_score(gt, pred)
     precision, recall, f_score, support = precision_recall_fscore_support(gt, pred,
                                                                           average='binary', zero_division=0.0)
-    return accuracy, precision, recall, f_score, latency/sum(gt) if np.any(gt) else 0.0
+    positive_count = np.count_nonzero(gt)
+    return accuracy, precision, recall, f_score, latency / positive_count if positive_count else 0.0
 
 
 # calculate the point-adjusted f-score

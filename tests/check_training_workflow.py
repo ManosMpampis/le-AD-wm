@@ -203,10 +203,14 @@ def f1(labels, decisions):
 def check_plan(directory, calibration, labels, plan):
     size = EVALUATION_WINDOW
     starts = list(range(0, len(labels) - size + 1, plan["stride"]))
-    if plan.get("include_last_window") and starts[-1] != len(labels) - size:
+    has_tail = plan.get("include_last_window") and starts[-1] != len(labels) - size
+    if has_tail:
         starts.append(len(labels) - size)
     left, right = plan.get("crop", (0, size))
     intervals = [(start + left, start + right) for start in starts]
+    if has_tail and plan.get("require_non_overlap"):
+        start, end = intervals[-1]
+        intervals[-1] = (max(start, intervals[-2][1]), end)
     axis = plan["axis"]
     counts = np.zeros(len(labels), dtype=np.int32)
     for start, end in intervals:
@@ -325,7 +329,8 @@ def check_evaluation(reconstruction, final, raw_train, labels, plans):
         contributions = [[] for _ in train]
         for start, row in zip(starts, rows):
             for time, score in enumerate(row[left:right], start + left):
-                contributions[time].append(score)
+                if not plan.get("require_non_overlap") or not contributions[time]:
+                    contributions[time].append(score)
         expected = [np.mean(values, dtype=np.float64) for values in contributions if values]
         if plan["axis"] == "window":
             expected = rows[:, left:right].mean(axis=1, dtype=np.float64)

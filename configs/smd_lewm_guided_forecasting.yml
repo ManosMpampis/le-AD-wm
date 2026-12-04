@@ -146,7 +146,7 @@ evaluator:
       stride: 128
       crop: null
       latency_offset: 256
-      include_last_window: false
+      include_last_window: true
       require_non_overlap: true
       reduction: null
       metric_window_size: 100

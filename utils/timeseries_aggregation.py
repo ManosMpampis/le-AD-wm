@@ -5,6 +5,8 @@ from numbers import Integral
 import numpy as np
 import torch
 
+from utils.collate import collate_custom
+
 
 class TimeseriesAggregator:
     """Accumulate complete windows using one placement rule in either pass.
@@ -64,7 +66,7 @@ class TimeseriesAggregator:
             values = values.numpy()
         return values, left + self.latency_offset
 
-    def update_record(self, scores, starts, indices):
+    def update_record(self, scores, starts, indices, *, tail_only=False):
         """Consume a batch in chronological order, yielding each affected output slice."""
         scores, offset = self._score_rows(scores)
         for row, start, index in zip(scores, starts, indices, strict=True):
@@ -73,6 +75,8 @@ class TimeseriesAggregator:
             position = start + offset
             a = min(self.series_length, max(0, position))
             b = min(self.series_length, max(0, position + len(row)))
+            if tail_only:
+                a = min(b, max(a, self._last_scored_end))
             self.scored_intervals[index] = (a, b)
             if a == b:
                 yield index, slice(0, 0)
@@ -92,27 +96,45 @@ class TimeseriesAggregator:
             yield index, placed
 
     @torch.no_grad()
-    def update(self, model, batch):
+    def update(self, model, batch, *, tail_only=False):
         """Score complete input windows and yield their chronological arrivals."""
         x = batch["ts_org"].to(self.device, dtype=torch.float32).transpose(1, 2).contiguous()
         meta = batch["meta"]
         with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             scores = model.score(x)
-        return self.update_record(scores, meta["start_idx"], meta["index"])
+        return self.update_record(scores, meta["start_idx"], meta["index"], tail_only=tail_only)
 
-    def evaluate_ts(self, model, dataloader):
-        """Score a dataset in batches and return the final accumulated state."""
+    def iter_updates(self, model, dataloader, *, log=None):
+        """Score regular windows, then try the uncovered suffix of an optional final window."""
         dataset = dataloader.dataset
-        self.reset(len(dataset.data), len(dataset))
+        tail = getattr(dataset, "tail", None)
+        self.reset(len(dataset.data), len(dataset) + int(tail is not None))
         for batch in dataloader:
-            for _ in self.update(model, batch):
-                pass
+            yield from self.update(model, batch)
+        if tail is None or self._last_scored_end == self.series_length:
+            return
+
+        # A right-aligned full input preserves model shape and score placement.
+        batch = collate_custom([tail])
+        try:
+            updates = self.update(model, batch, tail_only=True)
+        except (ValueError, RuntimeError, AssertionError) as error:
+            if log is not None:
+                log(f"Warning: could not score final window starting at {tail['meta']['start_idx']}: {error}")
+        else:
+            yield from updates
+
+    def evaluate_ts(self, model, dataloader, *, log=None):
+        """Score a dataset in batches and return the final accumulated state."""
+        for _ in self.iter_updates(model, dataloader, log=log):
+            pass
         return self.result()
 
     def result(self):
         """Snapshot scores, original half-open intervals and coverage."""
         scores = np.divide(self.record, self.counts, out=np.zeros_like(self.record), where=self.counts > 0)
-        return {"axis": self.axis, "scores": scores, "indices": self.indices.copy(),
+        return {"axis": self.axis, "series_length": self.series_length,
+                "scores": scores, "indices": self.indices.copy(),
                 "intervals": self.intervals.copy(), "cover_counts": self.counts.copy(),
                 "input_intervals": self.input_intervals.copy(),
                 "scored_intervals": self.scored_intervals.copy()}

@@ -17,6 +17,9 @@ class Model(torch.nn.Module):
     def score(self, windows):
         return windows[:, 0]
 
+    def score_length(self, window):
+        return window
+
 
 def preset(**settings):
     plan = {"input_window": 4, "stride": 4, "require_non_overlap": True}
@@ -31,6 +34,50 @@ def reject(action, expected):
         assert expected in str(error), str(error)
     else:
         raise AssertionError(f"expected ValueError mentioning {expected!r}")
+
+
+def check_final_window():
+    data = np.arange(11, dtype=np.float32)
+    series = SimpleNamespace(data=data[:, None], targets=data >= 8)
+
+    class Guided(Model):
+        def score(self, windows):
+            return windows[:, 0, 2:]
+
+        def score_length(self, window):
+            return window - 2
+
+    class RejectTail(Guided):
+        def score(self, windows):
+            if (windows[:, 0, 0] == 7).any():
+                raise ValueError("tail rejected")
+            return super().score(windows)
+
+    for model, first, last in ((Model(), 0, 11), (Guided(), 2, 11), (RejectTail(), 2, 10)):
+        messages = []
+        settings = {"stride": 2, "latency_offset": 2} if first else {}
+        evaluator = Evaluator(preset(include_last_window=True, **settings),
+                              logger=SimpleNamespace(log=messages.append))
+        evaluator.check_plans(model, series)
+        fitted = evaluator.calibrate(model, series)
+        assert fitted["non_overlap"]["covered_count"] == last - first
+        evaluator.evaluate(model, series)
+        batch = evaluator.aggregated["non_overlap"]["test"]
+        replay = evaluator.live_results["non_overlap"]
+        for key in ("scores", "labels", "cover_counts", "scored_intervals"):
+            np.testing.assert_array_equal(batch[key], replay[key])
+        covered = batch["cover_counts"] > 0
+        np.testing.assert_array_equal(np.flatnonzero(covered), np.arange(first, last))
+        np.testing.assert_array_equal(batch["cover_counts"][covered], 1)
+        np.testing.assert_array_equal(batch["scores"][covered], data[first:last])
+        np.testing.assert_array_equal(batch["labels"][covered], series.targets[first:last])
+        if last == len(data):
+            assert evaluator.traces["non_overlap"]["updates"][-1]["available_at"] == len(data)
+        else:
+            assert any("tail rejected" in message for message in messages)
+        if first:
+            assert any(f"start={first}" in message and f"tail={len(data) - last}" in message
+                       for message in messages)
 
 
 def main():
@@ -71,11 +118,10 @@ def main():
         np.testing.assert_array_equal(result["labels"], labels)
         assert len(evaluator.traces["non_overlap"]["updates"]) == 3
 
-    # True non-overlap is checked on the scored spans, including an off-grid tail.
-    for settings in ({"stride": 2}, {"stride": 4, "include_last_window": True}):
-        evaluator = Evaluator(preset(**settings))
-        reject(lambda: evaluator.calibrate(model, series), "intervals overlap")
-        assert model.training
+    # Regular scored windows must still be disjoint.
+    evaluator = Evaluator(preset(stride=2, include_last_window=True))
+    reject(lambda: evaluator.calibrate(model, series), "intervals overlap")
+    assert model.training
 
     # Warn about gaps and feed covered observations directly into the metrics.
     gapped = SimpleNamespace(data=np.array([2, 0, 0, 0, 9, 0, 1, 0, 0, 0], dtype=np.float32)[:, None],
@@ -101,6 +147,7 @@ def main():
             return windows[:, 0].to(torch.bfloat16)
 
     assert evaluator.calibrate(LowPrecisionScore(), series)["non_overlap"]["covered_count"] == 8
+    check_final_window()
     print("Non-overlap, label rules, coverage warnings, short series and bfloat16 scores passed.")
 
 
