@@ -27,7 +27,7 @@ def _evaluate(model, evaluator, test, calibration, directory, epoch, logger, *, 
     return results
 
 
-def final_evaluation(best_path, model, evaluator, train, test, logger):
+def final_evaluation(best_path, model, evaluator, train, test, logger, *, save_final=True, evaluate_dir=""):
     selected = torch.load(best_path, map_location="cpu", weights_only=False)
     model.load_state_dict(selected["model"])
     calibration = evaluator.calibrate(model, train)
@@ -35,8 +35,9 @@ def final_evaluation(best_path, model, evaluator, train, test, logger):
     final.update(kind="inference", calibration=calibration)
     directory = best_path.parent
     results = _evaluate(model, evaluator, test, calibration, directory, selected["epoch"], logger,
-                        report_dir=directory / "evaluation")
-    Checkpoints.save(final, directory / FINAL_CHECKPOINT)
+                        report_dir=f"{directory}/evaluation{evaluate_dir}")
+    if save_final:
+        Checkpoints.save(final, directory / FINAL_CHECKPOINT)
     return results
 
 

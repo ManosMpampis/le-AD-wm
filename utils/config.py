@@ -134,8 +134,8 @@ def create_config(config_file_env, config_file_exp, fname=None, version=None,
     multiple = phase_defs is not None
     if phase_defs is None:
         phase_defs = {config.pop("phase", "train"): {}}
-    if not isinstance(phase_defs, dict) or not 1 <= len(phase_defs) <= 2:
-        raise ValueError("phases must contain one or two named phase mappings")
+    if not isinstance(phase_defs, dict) or not phase_defs:
+        raise ValueError("phases must contain at least one named phase mapping")
     config.update(experiment_name=experiment, version=version)
     phases = {}
     data_identity = {key: value for key, value in data.items() if key not in {"wsz", "stride"}}

@@ -97,7 +97,7 @@ class Trainer:
         truncate_epoch_history(self.p["dir"], step)
 
     def fit(self, train_loader, val_loader, *, inference, checkpoint=None,
-            evaluator=None, calibration_data=None, test_data=None):
+            evaluator=None, calibration_data=None, test_data=None, test_loader=None):
         start_epoch = checkpoint["epoch"] if checkpoint is not None else 0
         if checkpoint is not None:
             self.resume(checkpoint)
@@ -110,8 +110,11 @@ class Trainer:
         for epoch in range(start_epoch + 1, epochs + 1):
             train = self.train_one_epoch(train_loader, epoch)
             validation = self.validate(val_loader, epoch)
-            self.scheduler.step()
             losses = {"train": train, "validation": validation}
+            if test_loader is not None:
+                validation_test = self.validate(test_loader, epoch)
+                losses["validation_test"] = validation_test #data will be as it was changed from the last plan
+            self.scheduler.step()
             for split, values in losses.items():
                 self.logger.metrics_summary(split, values, epoch)
                 record_losses(self.p, split, values, epoch, self.logger.log)

@@ -148,9 +148,10 @@ def main(args, update_dictionary=None, *, phase_config=None, minimum_window=None
     criterion = get_criterion(config["criterion"]).to(device)
     optimizer = get_optimizer(config["optimizer"], model)
     scheduler = get_scheduler(config["scheduler"], optimizer, config["epochs"])
-    evaluator = test = None
+    evaluator = test = test_loader =None
     if final_evaluation or config["eval_every"]:
         test = get_test_dataset(data, train)
+        test_loader = get_val_dataloader(config, validation)
         evaluator = Evaluator(config["evaluator"], device=device)
         evaluator.check_plans(model, train, test)
     metadata = inference_metadata(config, train, model, evaluator)
@@ -171,11 +172,12 @@ def main(args, update_dictionary=None, *, phase_config=None, minimum_window=None
             evaluator.logger = logger
         trainer = Trainer(config, model, criterion, optimizer, scheduler, device, logger)
         best = trainer.fit(train_loader, val_loader, inference=metadata, checkpoint=checkpoint,
-                           evaluator=evaluator, calibration_data=train, test_data=test)
+                           evaluator=evaluator, calibration_data=train, test_data=test, test_loader=test_loader)
         best_path = directory / BEST_CHECKPOINT
         logger.log(f"Selected validation loss={best['validation_loss']:.6f} at epoch {best['epoch']}")
         if final_evaluation:
             Scorer.final_evaluation(best_path, model, evaluator, train, test, logger)
+            Scorer.final_evaluation(directory / LATEST_CHECKPOINT, model, evaluator, train, test, logger, save_final=False, evaluate_dir="_latest")
         return best_path
     finally:
         logger.finalize()

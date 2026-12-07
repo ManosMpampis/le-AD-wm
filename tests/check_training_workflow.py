@@ -117,9 +117,7 @@ def csv_rows(path):
 
 
 def check_training_checkpoints(directory, completed):
-    assert {path.name for path in directory.glob("*.pth.tar")} == (
-        {LATEST, BEST} if directory.name == "pretrain" else {LATEST, BEST, FINAL}
-    )
+    assert {path.name for path in directory.glob("*.pth.tar")} == {LATEST, BEST, FINAL}
     latest, best = load(directory / LATEST), load(directory / BEST)
     history = jsonl(directory / "epochs.jsonl")
     assert [row["epoch"] for row in history] == list(range(1, completed + 1))
@@ -150,7 +148,8 @@ def check_handoff(pretrain, reconstruction, raw_train):
     assert selected["config"]["framework"]["predictor"]["domain"] == "frequency"
     for values in (latest["losses"]["train"], latest["losses"]["validation"]):
         assert {"reconstruction loss", "sigreg", "sigreg_tgt", "aux_loss"} <= values.keys()
-    assert not (pretrain / "test_evaluations.jsonl").exists()
+    evaluations = jsonl(pretrain / "test_evaluations.jsonl")
+    assert [(row["epoch"], row["selected"]) for row in evaluations] == [(selected["epoch"], True)]
 
     decoder_latest, decoder_best = check_training_checkpoints(reconstruction, completed=3)
     final = load(reconstruction / FINAL)

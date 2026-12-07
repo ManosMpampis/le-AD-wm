@@ -10,7 +10,7 @@ import numpy as np
 from sklearn.metrics import precision_recall_curve
 
 from data.mapping_dataset import MappingDataset
-from metrics.metrics import METRIC_NAMES, combine_all_evaluation_scores
+from metrics.metrics import METRIC_NAMES, combine_all_evaluation_scores, RANGE_METRICS
 from utils.common_config import get_val_dataloader
 from utils.decision_trace import DecisionTrace
 from utils.evaluation_artifacts import write_plan_artifacts
@@ -103,6 +103,8 @@ class Evaluator:
             raise ValueError("metrics must be a list of metric names or null")
         if self.metrics is not None and set(self.metrics) - METRIC_NAMES:
             raise ValueError(f"unknown evaluation metrics: {sorted(set(self.metrics) - METRIC_NAMES)}")
+        self.curve_based_metrics = (key for key in self.metrics if key in RANGE_METRICS)
+        self.point_based_metrics = (key for key in self.metrics if key not in RANGE_METRICS)
         self.artifact_options = _mapping(options.get("artifacts", {}), "evaluator.artifacts")
         plans = _mapping(options.get("plans"), "evaluator.plans")
         self.plans = {}
@@ -196,14 +198,16 @@ class Evaluator:
                             f"(unscored timesteps: start={start}, interior={interior}, tail={tail}). "
                             "Metrics use the covered observations.")
         oracle = self._oracle_threshold(scores, labels)
-        return {
+        out = {
             source: {
                 "threshold": value,
                 **combine_all_evaluation_scores(scores, labels, value, plan.metric_window_size,
-                                                metrics=self.metrics),
+                                                metrics=self.point_based_metrics),
             }
             for source, value in (("calibrated", threshold), ("oracle", oracle))
         }
+        out[""] = {"threshold": 0.0, **combine_all_evaluation_scores(scores, labels, 0.0, plan.metric_window_size, metrics=self.curve_based_metrics)}
+        return out
 
     def running_evaluator(self, model, dataset, *, calibration=None):
         """Replay each complete window in chronological order with independent plan state."""
