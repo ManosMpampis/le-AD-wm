@@ -57,6 +57,12 @@ def _build_guided_forecasting(encoder, **kwargs):
     return CrossAttentionLeWM(encoder, **kwargs)
 
 
+def _build_action_forecasting(encoder, **kwargs):
+    from models.lw_action_forecasting import ActionForecastingLeWM
+
+    return ActionForecastingLeWM(encoder, **kwargs)
+
+
 def _build_reconstruction(encoder, **kwargs):
     from models.recon_model import ReconModel
 
@@ -81,6 +87,7 @@ FRAMEWORK_REGISTRY = {
     "lewm": _build_latent,
     "lewm_reconstruction": _build_reconstruction,
     "lewm_guided_forecasting": _build_guided_forecasting,
+    "lewm_action_forecasting": _build_action_forecasting,
     "ae": _build_ae,
     "vae": _build_vae,
 }

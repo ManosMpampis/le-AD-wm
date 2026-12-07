@@ -1,15 +1,17 @@
 """Factories shared by LeWM pretraining and reconstruction."""
+import numpy as np
 import torch
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, CosineAnnealingWarmRestarts, MultiStepLR, ConstantLR, SequentialLR
 
 from utils.collate import collate_custom
-from losses import LeWMLoss, ReconstructionLoss
+from losses import ActionForecastingLoss, LeWMLoss, ReconstructionLoss
 from data import PSM, SMD, TSB
 
 CRITERION_BUILDERS = {
     "recon_l1": ReconstructionLoss,
     "reconstruction": ReconstructionLoss,
     "lewm": LeWMLoss,
+    "lewm_action_forecasting": ActionForecastingLoss,
 }
 
 DATASET_BUILDER = {
@@ -52,8 +54,9 @@ def get_test_dataset(p, train_dataset=None, *, normalization=None):
     builder, options = _dataset_options(p)
     if train_dataset is not None:
         return builder.test_split(train_dataset)
-    return builder(**options, train=False, mean_data=normalization["mean"],
-                   std_data=normalization["scale"])
+    # Saved inference metadata uses lists. StandardScaler expects array statistics.
+    return builder(**options, train=False, mean_data=np.asarray(normalization["mean"]),
+                   std_data=np.asarray(normalization["scale"]))
 
 
 def get_train_dataloader(p, dataset):

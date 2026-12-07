@@ -95,7 +95,7 @@ def _phase_config(shared, override, phase, index, base_dir):
     if amp.get("dtype", "torch.bfloat16") not in {"torch.bfloat16", "torch.float16"}:
         raise ValueError("amp.dtype must be torch.bfloat16 or torch.float16")
     resolved["amp"] = amp
-    if framework["name"] in ("lewm", "lewm_guided_forecasting"):
+    if framework["name"] in ("lewm", "lewm_guided_forecasting", "lewm_action_forecasting"):
         score_amp = framework.pop("amp", amp)
         if isinstance(resolved.get("evaluator"), dict):
             resolved["evaluator"].setdefault("amp", score_amp)

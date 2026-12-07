@@ -1,0 +1,100 @@
+# python lewm.py --config configs/smd_lewm_action_forecasting.yml --data-root /path/to/SMD
+# Use a different --version for each experiment. Replay the saved model with --score.
+experiment_name: smd_lewm_action_forecasting
+version: original
+output_root: results
+device: cuda:0
+threads: 4
+seed: 4
+validation_seed: 4
+epochs: 50
+batch_size: 128
+num_workers: 0
+save_every: 1
+eval_every: 10
+tensorboard: true
+amp: {enabled: false, dtype: torch.bfloat16}
+
+data:
+  name: smd
+  root: ../datasets/SMD
+  fname: machine-1-1.txt
+  wsz: 384
+  stride: 10
+  val_fraction: 0.1
+
+framework:
+  name: lewm_action_forecasting
+  backbone: {name: identity, in_ch: 38}
+  encoder:
+    name: resnet
+    in_ch: 38
+    out_ch: [16, 32]
+    kernels: [7, 5, 3]
+    residual_kernel: 5
+    strides: [2, 2]
+    norm: batch
+    act: gelu
+    dropout: 0.1
+    Pretrain: false
+    Freeze: false
+  context_crop: 1
+  target_crop: 1
+  num_actions: 4       # Capacity. Try 1, 2, 4, 8 with the same frozen encoder.
+  action_dim: 8        # Learned coordinates per code. One code covers the entire future.
+  width: 32
+  num_heads: 4
+  horizon_bins: 48     # Learned positions interpolate to other target lengths.
+  dropout: 0.0
+  sigma: 1.0           # Fixed residual scale in latent units, shared by loss and scoring.
+
+  # Training always integrates all codes. Calibrate each inference mode separately.
+  # mixture integrates all codes. map chooses the best joint fit among all codes.
+  # top_k decodes only the K highest history priors and takes the best joint fit.
+  # cem fits proposals to elite code vectors and keeps the best joint fit it visited.
+  score_mode: mixture
+  top_k: 1
+  cem: {samples: 8, iterations: 3, elites: 2, seed: 4}  # At most 24 distinct codes.
+
+optimizer:
+  name: adamw
+  optimizer_kwargs: {lr: 0.002, weight_decay: 0.01}
+scheduler: {name: constant}
+criterion:
+  name: lewm_action_forecasting
+  w_pred: 1.0
+  lambda_sigreg: 0.1
+  lambda_sigreg_tgt: 0.1
+  sigreg_kwargs: {num_slices: 16, freq_nodes: 17}
+
+evaluator:
+  batch_size: 128
+  calibration_quantile: 0.99
+  metrics: [accuracy, precision, recall, f1_score, Event F1, MCC, R_AUC_ROC, R_AUC_PR, VUS_ROC, VUS_PR]
+  artifacts: {enabled: false, csv: true, html: true}
+  # Scores cover the second half only. When changing the split, update the
+  # offsets to the raw history length and the non-overlap stride to the target length.
+  plans:
+    timeseries:
+      axis: timestep
+      input_window: 384
+      stride: 10
+      latency_offset: 192
+      include_last_window: true
+      metric_window_size: 100
+    non_overlap_window:
+      axis: timestep
+      input_window: 384
+      stride: 192
+      latency_offset: 192
+      include_last_window: true
+      require_non_overlap: true
+      metric_window_size: 100
+    window:
+      axis: window
+      input_window: 384
+      stride: 10
+      latency_offset: 192
+      include_last_window: true
+      reduction: sum
+      metric_window_size: 100
